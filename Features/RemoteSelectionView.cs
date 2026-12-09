@@ -74,7 +74,9 @@ namespace EmmaCardSelect.Features {
                 view.txt_CardNum.visible = true;
                 Disable(view.btn_Lose); Disable(view.btn_Cancel); Disable(view.btn_Bestow);
                 Disable(view.btn_Mix); Disable(view.btn_Sure); Disable(view.btn_Select);
-                view.txt_CardNum.text = "樱羽艾玛选牌（只读） · " + cards.Length + " 张";
+                view.SetSize(root.width, root.height);
+                view.SetXY(0, 0);
+                ConfigureTitle(view, cards.Length);
                 view.list_Card.itemRenderer = (index, item) => {
                     if (item is UILoseCard_Button_Large button && index >= 0 && index < cards.Length) {
                         button.InitDate(index, new HandCardData(cards[index], index, 0));
@@ -83,8 +85,6 @@ namespace EmmaCardSelect.Features {
                         if (button.com_Card != null) button.com_Card.touchable = false;
                     }
                 };
-                view.SetSize(root.width, root.height);
-                view.SetXY(0, 0);
                 view.sortingOrder = UIHelper.GetWindowConfig(UIWindowType.LoseCard).Layer;
                 root.AddChild(view);
                 view.list_Card.numItems = cards.Length;
@@ -95,6 +95,45 @@ namespace EmmaCardSelect.Features {
                 SdkLog.Warn(Tag, "原版选牌样式无法创建，改用文字列表：" + ex.Message);
                 return false;
             }
+        }
+
+
+        // 原版 txt_CardNum 只为“0/1”一类计数预留了很窄的区域。
+        // 远端只读标题需要更宽的单行区域，因此保留原位置中心，扩宽、缩小字号并略微下移。
+        private static void ConfigureTitle(UILoseCardWindow view, int cardCount) {
+            var title = view.txt_CardNum;
+            float originalX = title.x;
+            float originalY = title.y;
+            float originalWidth = title.width;
+            float originalHeight = title.height;
+            float originalCenterX = originalX + originalWidth * 0.5f;
+
+            const float sideMargin = 32f;
+            const float preferredWidth = 520f;
+            const float titleFontSize = 20f;
+            const float verticalOffset = 24f;
+            float availableWidth = Math.Max(120f, view.width - sideMargin * 2f);
+            float titleWidth = Math.Min(availableWidth, Math.Max(originalWidth, preferredWidth));
+            float titleHeight = Math.Max(originalHeight, 40f);
+            float maxX = Math.Max(sideMargin, view.width - titleWidth - sideMargin);
+            float titleX = Mathf.Clamp(originalCenterX - titleWidth * 0.5f, sideMargin, maxX);
+            float maxY = Math.Max(0f, view.height - titleHeight - 16f);
+            float titleY = Mathf.Clamp(originalY + verticalOffset, 0f, maxY);
+
+            title.autoSize = AutoSizeType.None;
+            title.singleLine = true;
+            title.align = AlignType.Center;
+            title.verticalAlign = VertAlignType.Middle;
+            title.SetSize(titleWidth, titleHeight);
+            title.SetXY(titleX, titleY);
+
+            var format = title.textFormat;
+            format.size = (int)titleFontSize;
+            title.textFormat = format;
+            title.text = "樱羽艾玛选牌（只读） · " + cardCount + " 张";
+
+            SdkLog.Info(Tag, "选牌标题布局已调整：字号=" + titleFontSize +
+                "，宽度=" + titleWidth + "，Y=" + originalY + "→" + title.y);
         }
 
         private static void Disable(GButton? button) {
