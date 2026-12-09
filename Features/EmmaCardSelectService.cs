@@ -19,6 +19,7 @@ namespace EmmaCardSelect.Features {
         private const int ActiveSkillId = 30802;
         private const int SelectCardActionId = 5403;
         private const int QueueLimit = 256;
+        private const int MaxDiagnosticBytes = 16384;
         private static readonly TimeSpan WindowLifetime = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(8);
 
@@ -79,6 +80,7 @@ namespace EmmaCardSelect.Features {
             internal long Sn;
             internal int DataLength;
             internal List<ActionSnapshot>? Actions;
+            internal byte[]? RawData;
         }
 
         internal EmmaCardSelectService() {
@@ -195,10 +197,17 @@ namespace EmmaCardSelect.Features {
 
         private void OnRawAction(RawActionEvent evt) {
             if (evt == null) return;
-            // SDK 的 RawActionEvent 不包含 NotBro，不能用它判定候选数据的广播状态。
+            // RawAction 没有 NotBro。仅为 5403 保留有限大小的快照，主线程解析并记录统计。
+            // 不以未知广播状态开启远端窗口；只对本人或已确认可广播的数据打印具体牌名。
+            int length = evt.Data?.Length ?? 0;
+            byte[]? data = null;
+            if (evt.Id == SelectCardActionId && length > 0 && length <= MaxDiagnosticBytes) {
+                if ((object?)evt.Data is byte[] bytes) data = (byte[])bytes.Clone();
+                else if ((object?)evt.Data is Google.Protobuf.ByteString protobuf) data = protobuf.ToByteArray();
+            }
             Enqueue(new Observation {
                 Type = Kind.Raw, Generation = Generation(), Id = evt.Id, Sn = evt.Sn,
-                PlayerId = evt.PlayerId, DataLength = evt.Data?.Length ?? 0
+                PlayerId = evt.PlayerId, DataLength = length, RawData = data
             });
         }
 
@@ -362,10 +371,11 @@ namespace EmmaCardSelect.Features {
                     case Kind.Raw:
                         if (!_firstRaw) {
                             _firstRaw = true;
-                            SdkLog.Info(Tag, "SDK RawAction 已收到首条动作（诊断模式）。" );
+                            SdkLog.Info(Tag, "SDK RawAction 已收到首条动作（候选数据诊断模式）。" );
                         }
                         if (item.Id == SelectCardActionId) {
                             SdkLog.Info(Tag, "RawAction 收到 5403：sn=" + item.Sn + "，player=" + item.PlayerId + "，bytes=" + item.DataLength + "；NotBro 未提供。" );
+                            DiagnoseRawSelection(game, item);
                             _recentSelection[item.PlayerId] = DateTime.UtcNow;
                             _skillPending.Remove(item.PlayerId);
                         }
@@ -387,6 +397,63 @@ namespace EmmaCardSelect.Features {
                         if (item.PlayerId == _actor) CloseRemote("该玩家开始行动（1026）");
                         break;
                 }
+            }
+        }
+
+        private static void DiagnoseRawSelection(GameLogicManager game, Observation item) {
+            if (item.DataLength == 0) {
+                SdkLog.Info(Tag, "5403 SDK 数据为空：没有候选载荷。sn=" + item.Sn);
+                return;
+            }
+            if (item.RawData == null) {
+                SdkLog.Warn(Tag, "5403 SDK 数据未复制（类型不支持或超过诊断大小上限）：sn=" + item.Sn + "，bytes=" + item.DataLength);
+                return;
+            }
+            try {
+                var payload = ByteBuf.ReadObject<SelectCardC2S>(item.RawData);
+                if (payload == null) {
+                    SdkLog.Warn(Tag, "5403 SDK 数据解析未返回对象：sn=" + item.Sn);
+                    return;
+                }
+                int count = payload.CardIds.Count;
+                int positive = 0;
+                int recognized = 0;
+                foreach (int id in payload.CardIds) {
+                    if (id <= 0) continue;
+                    positive++;
+                    try { if (id.GetCardConfigure() != null) recognized++; }
+                    catch (Exception) { }
+                }
+                SdkLog.Info(Tag, "5403 SDK 解析成功：sn=" + item.Sn + "，候选数量=" + count +
+                    "，正数牌号数量=" + positive + "，已识别牌号数量=" + recognized + "，非正数条目=" + (count - positive));
+                if (count == 0) {
+                    SdkLog.Info(Tag, "5403 SDK 候选列表为空，不是界面创建失败。" );
+                    return;
+                }
+                if (game.account?.IsSelf(item.PlayerId) == true) {
+                    LogCandidateNames(payload, item.Sn, "本人测试");
+                } else {
+                    SdkLog.Info(Tag, "5403 SDK 广播状态未知：只记录候选数量，不输出其他玩家未确认公开的牌名，不创建窗口。" );
+                }
+            } catch (Exception ex) {
+                SdkLog.Warn(Tag, "5403 SDK 解析失败：sn=" + item.Sn + "，" + ex.GetType().Name + "：" + ex.Message);
+            }
+        }
+
+        private static void LogCandidateNames(SelectCardC2S payload, long sn, string source) {
+            // 保持原版候选顺序和重复项。禁止猜测未知牌号，名字加载失败时保留已知 ID。
+            SdkLog.Info(Tag, "5403 " + source + "候选列表：sn=" + sn + "，skill=" + payload.SkillId +
+                "，共 " + payload.CardIds.Count + " 张。" );
+            for (int i = 0; i < payload.CardIds.Count; i++) {
+                int id = payload.CardIds[i];
+                if (id <= 0) {
+                    SdkLog.Info(Tag, "  [" + (i + 1) + "] 未公开或无效牌号");
+                    continue;
+                }
+                string name = "名称未就绪";
+                try { name = id.GetCardConfigure()?.NameID.GetLocal(UIStringType.Card) ?? name; }
+                catch (Exception) { }
+                SdkLog.Info(Tag, "  [" + (i + 1) + "] id=" + id + "，" + name);
             }
         }
 
@@ -449,6 +516,7 @@ namespace EmmaCardSelect.Features {
                         _seenSelections.Add(action.Sn);
                         continue;
                     }
+                    LogCandidateNames(payload, action.Sn, "已确认广播");
                     var ids = new int[payload.CardIds.Count];
                     bool complete = true;
                     for (int i = 0; i < ids.Length; i++) {
@@ -510,6 +578,7 @@ namespace EmmaCardSelect.Features {
                     if (now >= _readyUntil) CloseRemote("界面未就绪（8 秒超时）");
                     return;
                 }
+                SdkLog.Info(Tag, "准备创建只读窗口：sn=" + _sn + "，候选数量=" + _cards.Length);
                 _view.Show(_cards);
                 _presented = true;
                 SdkLog.Info(Tag, "已显示独立只读选牌窗口：sn=" + _sn + "，player=" + _actor);
