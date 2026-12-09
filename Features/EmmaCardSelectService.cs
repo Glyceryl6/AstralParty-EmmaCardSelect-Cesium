@@ -50,6 +50,7 @@ namespace EmmaCardSelect.Features {
         private DateTime _expires;
         private DateTime _readyUntil;
         private bool _presented;
+        private bool _readyWaitLogged;
 
         private PredictActionS2CRPC? _predictRpc;
         private PredictActionS2CRPC.OnPredictActionS2CServerDelegate? _predictOriginal;
@@ -371,13 +372,13 @@ namespace EmmaCardSelect.Features {
                     case Kind.Raw:
                         if (!_firstRaw) {
                             _firstRaw = true;
-                            SdkLog.Info(Tag, "SDK RawAction 已收到首条动作（候选数据诊断模式）。" );
+                            SdkLog.Info(Tag, "SDK RawAction 已收到首条动作（远端选牌展示模式）。" );
                         }
                         if (item.Id == SelectCardActionId) {
                             SdkLog.Info(Tag, "RawAction 收到 5403：sn=" + item.Sn + "，player=" + item.PlayerId + "，bytes=" + item.DataLength + "；NotBro 未提供。" );
-                            DiagnoseRawSelection(game, item);
                             _recentSelection[item.PlayerId] = DateTime.UtcNow;
                             _skillPending.Remove(item.PlayerId);
+                            HandleRawSelection(game, room, item);
                         }
                         break;
                     case Kind.Skill:
@@ -400,7 +401,45 @@ namespace EmmaCardSelect.Features {
             }
         }
 
-        private static void DiagnoseRawSelection(GameLogicManager game, Observation item) {
+        private void HandleRawSelection(GameLogicManager game, RoomInfo room, Observation item) {
+            // RawAction 来自 1002 原始动作流，SDK 不提供 NotBro 字段。
+            // 已通过双客户端测试确认该 5403 载荷包含对方选牌窗口的真实候选牌，
+            // 因此仅对远端 308 号角色解析出的完整候选列表创建只读展示。
+            if (item.Sn <= 0) {
+                SdkLog.Warn(Tag, "5403 操作序号无效，无法关联选牌窗口：sn=" + item.Sn);
+                return;
+            }
+            if (_seenSelections.Contains(item.Sn)) {
+                SdkLog.Info(Tag, "5403 已处理过，忽略重复 RawAction：sn=" + item.Sn);
+                return;
+            }
+            if (game.account?.IsSelf(item.PlayerId) == true) {
+                if (item.RawData != null) {
+                    try {
+                        var ownPayload = ByteBuf.ReadObject<SelectCardC2S>(item.RawData);
+                        if (ownPayload != null) LogCandidateNames(ownPayload, item.Sn, "本人测试");
+                    } catch (Exception ex) {
+                        SdkLog.Warn(Tag, "本人 5403 诊断解析失败：" + ex.GetType().Name + "：" + ex.Message);
+                    }
+                }
+                CloseRemote("本人开始选牌");
+                SdkLog.Info(Tag, "5403 属于本人，继续使用原版选牌窗口。sn=" + item.Sn);
+                _seenSelections.Add(item.Sn);
+                return;
+            }
+            if (!IsRemoteEmma(game, item.PlayerId)) {
+                var remotePlayer = game.battle?.GetPlayerDataById(item.PlayerId)?.player;
+                if (remotePlayer?.Hero == null)
+                    SdkLog.Info(Tag, "5403 的玩家角色信息尚未就绪，暂不显示。player=" + item.PlayerId + "，sn=" + item.Sn);
+                else
+                    SdkLog.Info(Tag, "5403 不属于 308 号角色，忽略。player=" + item.PlayerId + "，sn=" + item.Sn);
+                return;
+            }
+            if (room._finishSn.Contains(item.Sn)) {
+                SdkLog.Info(Tag, "5403 已完成，不再显示：sn=" + item.Sn);
+                _seenSelections.Add(item.Sn);
+                return;
+            }
             if (item.DataLength == 0) {
                 SdkLog.Info(Tag, "5403 SDK 数据为空：没有候选载荷。sn=" + item.Sn);
                 return;
@@ -427,14 +466,35 @@ namespace EmmaCardSelect.Features {
                 SdkLog.Info(Tag, "5403 SDK 解析成功：sn=" + item.Sn + "，候选数量=" + count +
                     "，正数牌号数量=" + positive + "，已识别牌号数量=" + recognized + "，非正数条目=" + (count - positive));
                 if (count == 0) {
-                    SdkLog.Info(Tag, "5403 SDK 候选列表为空，不是界面创建失败。" );
+                    SdkLog.Info(Tag, "5403 候选列表为空，不创建窗口。sn=" + item.Sn);
+                    _seenSelections.Add(item.Sn);
                     return;
                 }
-                if (game.account?.IsSelf(item.PlayerId) == true) {
-                    LogCandidateNames(payload, item.Sn, "本人测试");
-                } else {
-                    SdkLog.Info(Tag, "5403 SDK 广播状态未知：只记录候选数量，不输出其他玩家未确认公开的牌名，不创建窗口。" );
+                if (payload.SkillId != 0 && payload.SkillId != ActiveSkillId) {
+                    SdkLog.Info(Tag, "5403 不属于樱羽艾玛主动技能：skill=" + payload.SkillId + "，sn=" + item.Sn);
+                    _seenSelections.Add(item.Sn);
+                    return;
                 }
+                LogCandidateNames(payload, item.Sn, "已确认的远端");
+                var ids = new int[count];
+                for (int i = 0; i < count; i++) {
+                    ids[i] = payload.CardIds[i];
+                    if (ids[i] <= 0 || ids[i].GetCardConfigure() == null) {
+                        SdkLog.Warn(Tag, "5403 候选列表包含无法显示的牌号，保留原版行为：sn=" + item.Sn + "，index=" + i + "，id=" + ids[i]);
+                        return;
+                    }
+                }
+
+                _seenSelections.Add(item.Sn);
+                CloseRemote("新选牌动作");
+                _actor = item.PlayerId;
+                _sn = item.Sn;
+                _cards = ids;
+                _readyUntil = DateTime.UtcNow + ReadyTimeout;
+                _expires = DateTime.UtcNow + WindowLifetime;
+                _presented = false;
+                SdkLog.Info(Tag, "5403 远端候选数据已确认，准备显示只读窗口：sn=" + item.Sn +
+                    "，player=" + item.PlayerId + "，skill=" + payload.SkillId + "，cards=" + ids.Length);
             } catch (Exception ex) {
                 SdkLog.Warn(Tag, "5403 SDK 解析失败：sn=" + item.Sn + "，" + ex.GetType().Name + "：" + ex.Message);
             }
@@ -574,12 +634,26 @@ namespace EmmaCardSelect.Features {
                 }
             }
             if (!_presented) {
-                if (!UIManager.hasInstance || !game.battle.clientFinishReady || game.battle.GetSelfPlayerData() == null) {
+                // 只读展示不依赖本机手牌/玩家数据；只等待 UI 根节点与战斗客户端初始化完成。
+                if (!UIManager.hasInstance || !game.battle.clientFinishReady) {
+                    if (!_readyWaitLogged) {
+                        _readyWaitLogged = true;
+                        SdkLog.Info(Tag, "候选牌已收到，等待界面就绪：UIManager=" + UIManager.hasInstance +
+                            "，clientFinishReady=" + game.battle.clientFinishReady + "，sn=" + _sn);
+                    }
                     if (now >= _readyUntil) CloseRemote("界面未就绪（8 秒超时）");
                     return;
                 }
                 SdkLog.Info(Tag, "准备创建只读窗口：sn=" + _sn + "，候选数量=" + _cards.Length);
-                _view.Show(_cards);
+                if (!_view.Show(_cards)) {
+                    if (!_readyWaitLogged) {
+                        _readyWaitLogged = true;
+                        SdkLog.Warn(Tag, "只读窗口创建失败，将继续重试：sn=" + _sn);
+                    }
+                    if (now >= _readyUntil) CloseRemote("只读窗口创建失败");
+                    return;
+                }
+                _readyWaitLogged = false;
                 _presented = true;
                 SdkLog.Info(Tag, "已显示独立只读选牌窗口：sn=" + _sn + "，player=" + _actor);
             }
@@ -590,6 +664,7 @@ namespace EmmaCardSelect.Features {
             _actor = _sn = 0;
             _cards = null;
             _presented = false;
+            _readyWaitLogged = false;
             _view.Close();
             if (sn != 0) SdkLog.Info(Tag, "已关闭只读选牌：sn=" + sn + "，原因=" + reason);
         }

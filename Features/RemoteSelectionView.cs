@@ -17,13 +17,24 @@ namespace EmmaCardSelect.Features {
         private bool _loading;
         private bool _disposed;
 
-        internal void Show(int[] cards) {
+        internal bool Show(int[] cards) {
             Close();
-            if (_disposed || cards.Length == 0) return;
+            if (_disposed || cards == null || cards.Length == 0) return false;
             _cards = (int[])cards.Clone();
-            if (TryShowNative(_cards)) return;
-            ShowText(_cards);
-            if (!_loading) LoadNativeAsync().Forget();
+            try {
+                if (TryShowNative(_cards)) {
+                    SdkLog.Info(Tag, "只读选牌窗口已使用原版 LoseCard 卡牌界面显示：cards=" + _cards.Length);
+                    return true;
+                }
+                ShowText(_cards);
+                SdkLog.Info(Tag, "原版 LoseCard 资源尚未就绪，已显示文字候选列表：cards=" + _cards.Length);
+                if (!_loading) LoadNativeAsync().Forget();
+                return true;
+            } catch (Exception ex) {
+                SdkLog.Warn(Tag, "只读选牌窗口创建失败：" + ex.GetType().Name + "：" + ex.Message);
+                Close();
+                return false;
+            }
         }
 
         // 先给出可读的候选列表，原版资源完成加载后再替换；关闭后不会由异步回调重开。
@@ -33,7 +44,8 @@ namespace EmmaCardSelect.Features {
                 if (UIPackage.GetByName("LoseCard") == null)
                     await UIPackage.AddPackageAsync("LoseCard", string.Empty);
                 if (_disposed || _cards == null) return;
-                TryShowNative(_cards);
+                if (TryShowNative(_cards))
+                    SdkLog.Info(Tag, "原版 LoseCard 资源已加载，已将文字列表替换为卡牌界面。");
             } catch (Exception ex) {
                 SdkLog.Warn(Tag, "原版选牌资源加载失败，保留文字列表：" + ex.Message);
             } finally {
@@ -47,14 +59,19 @@ namespace EmmaCardSelect.Features {
             try {
                 view = UILoseCardWindow.CreateInstance();
                 if (view == null || view.type == null || view.list_Card == null || view.txt_CardNum == null) {
+                    SdkLog.Warn(Tag, "原版 LoseCard 窗口缺少必要组件，改用文字列表。");
                     view?.Dispose();
                     return false;
                 }
                 var root = GRoot.inst;
                 view.type.selectedIndex = 4;
+                view.visible = true;
+                view.alpha = 1f;
                 view.touchable = false;
                 view.opaque = false;
+                view.list_Card.visible = true;
                 view.list_Card.touchable = false;
+                view.txt_CardNum.visible = true;
                 Disable(view.btn_Lose); Disable(view.btn_Cancel); Disable(view.btn_Bestow);
                 Disable(view.btn_Mix); Disable(view.btn_Sure); Disable(view.btn_Select);
                 view.txt_CardNum.text = "樱羽艾玛选牌（只读） · " + cards.Length + " 张";
