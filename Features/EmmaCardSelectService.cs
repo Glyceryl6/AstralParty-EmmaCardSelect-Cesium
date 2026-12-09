@@ -3,210 +3,526 @@ using System;
 using System.Collections.Generic;
 using CesiumLoader.SDK.Gameplay;
 using CesiumLoader.SDK.Logging;
-using CesiumLoader.SDK.Runtime;
+using Core.Net;
 using Core.Scene;
 using Cysharp.Threading.Tasks;
 using GameLogic;
-using Google.Protobuf;
+using party.protocol;
 using UI;
 using GameSceneManager = Core.Scene.SceneManager;
 
 namespace EmmaCardSelect.Features {
-    /// <summary>
-    /// 原版 ActionListener 只在 action.PlayerId 是自己时调用
-    /// LoseCardWindow.ShowSelectCard（动作 5403，樱羽艾玛的主动技能）。
-    /// 这里监听原始动作流，在非本人施放时以只读方式补上窗口。
-    /// </summary>
+    /// <summary>只观察已收到的动作；不改变预测动作、操作序号或原版窗口。</summary>
     internal sealed class EmmaCardSelectService : IDisposable {
+        private const string Tag = "EmmaCardSelect";
+        private const int HeroId = 308;
+        private const int ActiveSkillId = 30802;
         private const int SelectCardActionId = 5403;
-        private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(8);
+        private const int QueueLimit = 256;
         private static readonly TimeSpan WindowLifetime = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(8);
 
-        private readonly HashSet<long> _seen = new HashSet<long>();
-        private bool _subscribed;
-        private bool _remoteOpen;
-        private long _remoteSn;
-        private long _remoteActorId;
-        private DateTime _remoteExpire;
-        private DateTime _remoteGraceUntil;
+        private readonly object _gate = new object();
+        private readonly Queue<Observation> _queue = new Queue<Observation>();
+        private readonly HashSet<long> _seenSelections = new HashSet<long>();
+        private readonly HashSet<long> _seenActions = new HashSet<long>();
+        private readonly Queue<long> _seenActionOrder = new Queue<long>();
+        private readonly Dictionary<long, DateTime> _skillPending = new Dictionary<long, DateTime>();
+        private readonly Dictionary<long, DateTime> _recentSelection = new Dictionary<long, DateTime>();
+        private readonly RemoteSelectionView _view = new RemoteSelectionView();
+        private volatile bool _disposed;
         private int _generation;
+        private int _dropped;
+        private bool _rawFallback;
+        private bool _predictConflictLogged;
+        private bool _resultConflictLogged;
+        private bool _startConflictLogged;
+        private bool _firstBatch;
+        private bool _firstRaw;
+        private DateTime _nextHookCheck;
+        private DateTime _nextSdkCheck;
+        private RoomInfo? _room;
+        private long _roomStart;
+        private long _actor;
+        private long _sn;
+        private int[]? _cards;
+        private DateTime _expires;
+        private DateTime _readyUntil;
+        private bool _presented;
 
-        internal EmmaCardSelectService() {
-            Subscribe();
+        private PredictActionS2CRPC? _predictRpc;
+        private PredictActionS2CRPC.OnPredictActionS2CServerDelegate? _predictOriginal;
+        private PredictActionS2CRPC.OnPredictActionS2CServerDelegate? _predictWrapper;
+        private SelectCardS2CRPC? _resultRpc;
+        private SelectCardS2CRPC.OnSelectCardS2CServerDelegate? _resultOriginal;
+        private SelectCardS2CRPC.OnSelectCardS2CServerDelegate? _resultWrapper;
+        private ActionStartNotifyS2CRPC? _startRpc;
+        private ActionStartNotifyS2CRPC.OnActionStartNotifyS2CServerDelegate? _startOriginal;
+        private ActionStartNotifyS2CRPC.OnActionStartNotifyS2CServerDelegate? _startWrapper;
+
+        private enum Kind { Batch, Raw, Skill, Result, Start }
+
+        private sealed class ActionSnapshot {
+            internal int Id;
+            internal long Sn;
+            internal long PlayerId;
+            internal bool NotBro;
+            internal int DataLength;
+            internal byte[]? Data;
         }
 
-        private void Subscribe() {
-            if (_subscribed) return;
-            GameEvents.RawAction += OnRawAction;
-            _subscribed = true;
-            try {
-                GameEvents.StartAutoHook();
-            } catch (Exception ex) {
-                SdkLog.Warn("EmmaCardSelect", "订阅动作事件失败：" + ex.Message);
-            }
+        private sealed class Observation {
+            internal Kind Type;
+            internal int Generation;
+            internal long PlayerId;
+            internal int Id;
+            internal long Sn;
+            internal int DataLength;
+            internal List<ActionSnapshot>? Actions;
+        }
+
+        internal EmmaCardSelectService() {
+            SdkLog.Info(Tag, "1.0.1 已初始化；等待进入对局并安装动作观察。" );
+            GameEvents.SkillUsed += OnSkillUsed;
+            try { GameEvents.StartAutoHook(); }
+            catch (Exception ex) { SdkLog.Warn(Tag, "SDK 事件维护启动失败：" + ex.Message); }
         }
 
         internal void Reset() {
-            _generation++;
-            _seen.Clear();
-            CloseRemote();
+            lock (_gate) {
+                _generation++;
+                _queue.Clear();
+                _dropped = 0;
+            }
+            CloseRemote("场景或房间切换");
+            Unhook();
+            SetRawFallback(false);
+            _room = null;
+            _roomStart = 0;
+            _seenSelections.Clear();
+            _seenActions.Clear();
+            _seenActionOrder.Clear();
+            _skillPending.Clear();
+            _recentSelection.Clear();
+            _predictConflictLogged = _resultConflictLogged = _startConflictLogged = false;
+            _firstBatch = _firstRaw = false;
+            _nextHookCheck = _nextSdkCheck = DateTime.MinValue;
         }
 
         public void Dispose() {
-            _generation++;
-            if (_subscribed) {
-                GameEvents.RawAction -= OnRawAction;
-                _subscribed = false;
-            }
-            CloseRemote();
-            _seen.Clear();
+            _disposed = true;
+            GameEvents.SkillUsed -= OnSkillUsed;
+            Reset();
+            _view.Dispose();
+            SdkLog.Info(Tag, "已卸载。" );
         }
 
         internal void Tick() {
-            if (!_remoteOpen) return;
-            if (DateTime.UtcNow >= _remoteExpire) {
-                CloseRemote();
-                return;
-            }
+            if (_disposed) return;
             try {
-                if (GameLogicManager.hasInstance) {
-                    RoomInfo? room = GameLogicManager.inst.room?.curRoomInfo;
-                    if (room?._finishSn != null && room._finishSn.Contains(_remoteSn)) {
-                        // 施放者已提交选择，动作被游戏标记为完成。
-                        CloseRemote();
-                        return;
-                    }
+                if (!TryGetBattle(out var game, out var room)) {
+                    if (_room != null) Reset();
+                    return;
                 }
-            } catch (Exception) { /* 房间切换中。 */ }
-            if (!UIManager.hasInstance || !UIManager.inst.loseCard.isShowing) {
-                CloseRemote();
+                if (!ReferenceEquals(_room, room) || _roomStart != room.StartTime) {
+                    Reset();
+                    _room = room;
+                    _roomStart = room.StartTime;
+                    SdkLog.Info(Tag, "已进入对局，开始观察 1002、5404 和 1026。" );
+                }
+                DateTime now = DateTime.UtcNow;
+                if (now >= _nextHookCheck) {
+                    _nextHookCheck = now.AddMilliseconds(250);
+                    EnsureObservers(game);
+                }
+                // SDK 自身每秒也会维护；手动补一次以便恢复战斗回调重建。
+                if (now >= _nextSdkCheck) {
+                    _nextSdkCheck = now.AddSeconds(1);
+                    GameEvents.EnsureHooked();
+                }
+                Drain(game, room);
+                CheckSkillDiagnostics(now);
+                UpdateWindow(game, room, now);
+            } catch (Exception ex) {
+                SdkLog.Warn(Tag, "更新失败：" + ex.GetType().Name + "：" + ex.Message);
+                CloseRemote("更新异常");
+                _nextHookCheck = DateTime.UtcNow.AddSeconds(1);
             }
         }
 
-        // RawAction 在网络线程触发；窗口操作必须回到主线程。
+        private static bool TryGetBattle(out GameLogicManager game, out RoomInfo room) {
+            game = null!;
+            room = null!;
+            if (!GameLogicManager.hasInstance || !GameSceneManager.hasInstance ||
+                GameSceneManager.inst.currentType.Value != SceneType.Battle) return false;
+            game = GameLogicManager.inst;
+            var current = game.room?.curRoomInfo;
+            if (current == null || current.State != party.model.Room.Types.State.Running ||
+                game.battle == null || game.battle.PlayerDatas == null ||
+                game.battle.PlayerDatas.Count == 0) return false;
+            room = current;
+            return true;
+        }
+
+        // RPC 回调可能在网络线程执行；只复制有限的观察信息，不读 Unity 对象。
+        // 仅在主线程 Tick 中处理。generation 防止切场景后旧回调重新打开窗口。
+        private int Generation() { lock (_gate) return _generation; }
+        private void Enqueue(Observation observation) {
+            lock (_gate) {
+                if (_disposed || observation.Generation != _generation) return;
+                if (_queue.Count >= QueueLimit) { _queue.Dequeue(); _dropped++; }
+                _queue.Enqueue(observation);
+            }
+        }
+
+        private void ObservePredict(PredictActionS2C model, int generation) {
+            if (model?.Actions == null) return;
+            var actions = new List<ActionSnapshot>();
+            foreach (var action in model.Actions) {
+                if (action == null) continue;
+                int length = action.Data?.Length ?? 0;
+                var snapshot = new ActionSnapshot {
+                    Id = action.Id, Sn = action.Sn, PlayerId = action.PlayerId,
+                    NotBro = action.NotBro, DataLength = length
+                };
+                // NotBro 的动作只记录元数据，不复制候选信息；不恢复掩码或请求缺失数据。
+                if (action.Id == SelectCardActionId && !action.NotBro && length > 0)
+                    snapshot.Data = action.Data.ToByteArray();
+                actions.Add(snapshot);
+            }
+            Enqueue(new Observation { Type = Kind.Batch, Generation = generation, Actions = actions });
+        }
+
         private void OnRawAction(RawActionEvent evt) {
             if (evt == null) return;
-            int id = evt.Id;
-            long sn = evt.Sn;
-            long playerId = evt.PlayerId;
-            byte[]? data = evt.Data;
-            try {
-                MainThread.Run(() => HandleAction(id, sn, playerId, data));
-            } catch (Exception) { /* SDK 回调不能影响游戏。 */ }
+            // SDK 的 RawActionEvent 不包含 NotBro，不能用它判定候选数据的广播状态。
+            Enqueue(new Observation {
+                Type = Kind.Raw, Generation = Generation(), Id = evt.Id, Sn = evt.Sn,
+                PlayerId = evt.PlayerId, DataLength = evt.Data?.Length ?? 0
+            });
         }
 
-        private void HandleAction(int id, long sn, long playerId, byte[]? data) {
-            try {
-                if (!GameLogicManager.hasInstance || !UIManager.hasInstance) return;
-                if (GameSceneManager.hasInstance &&
-                    GameSceneManager.inst.currentType.Value != SceneType.Battle) return;
-                GameLogicManager game = GameLogicManager.inst;
-                if (game.room?.curRoomInfo == null ||
-                    game.room.curRoomInfo.State != party.model.Room.Types.State.Running) return;
-                if (id == SelectCardActionId) {
-                    if (sn <= 0 || !_seen.Add(sn)) return;
-                    if (IsSelf(playerId)) {
-                        // 本人的原生窗口即将打开；先恢复我们可能改过的控件状态。
-                        CloseRemote();
-                        return;
-                    }
-                    if (data == null || data.Length == 0) return;
-                    ShowRemoteWindowAsync(sn, playerId, data, _generation);
-                    return;
+        private void OnSkillUsed(long playerId, int skillId) {
+            if (skillId != ActiveSkillId) return;
+            Enqueue(new Observation { Type = Kind.Skill, Generation = Generation(), PlayerId = playerId, Id = skillId });
+        }
+
+        private void SetRawFallback(bool enabled) {
+            if (_rawFallback == enabled) return;
+            if (enabled) GameEvents.RawAction += OnRawAction;
+            else GameEvents.RawAction -= OnRawAction;
+            _rawFallback = enabled;
+        }
+
+        // 只在原版回调仍直接占用槽位时安装。若 SDK/其他 Mod 已接管，则不抢占，
+        // 避免双方周期性重新包装同一个单槽委托。SDK RawAction 保留诊断用途。
+        private static bool IsNative(Delegate callback, object owner, string method) =>
+            ReferenceEquals(callback.Target, owner) && callback.Method.Name == method;
+
+        private void EnsureObservers(GameLogicManager game) {
+            if (!NetManager.hasInstance) return;
+            var rpc = NetManager.inst.RPC;
+            if (rpc == null) return;
+            EnsurePredict(rpc.PredictActionS2C, game.battle);
+            EnsureResult(rpc.SelectCardS2C, game.card);
+            EnsureStart(rpc.ActionStartNotifyS2C, game.battle);
+        }
+
+        private void EnsurePredict(PredictActionS2CRPC rpc, BattleLogic owner) {
+            if (rpc == null) return;
+            if (!ReferenceEquals(_predictRpc, rpc)) DetachPredict();
+            var current = rpc.OnPredictActionS2CServerCallBackAsync;
+            if (current == null) return;
+            if (current == _predictWrapper) { SetRawFallback(false); return; }
+            if (!IsNative(current, owner, "OnPredictActionS2CServerCallBack")) {
+                if (!_predictConflictLogged) {
+                    _predictConflictLogged = true;
+                    SdkLog.Warn(Tag, "1002 回调已由 SDK 或其他 Mod 包装；不覆盖它。若未安装本观察器，改用 SDK RawAction 诊断（不显示未核实广播状态的候选牌）。" );
                 }
-                // 她开始执行别的动作时收起只读窗口，避免一直挡在界面上。
-                // 留出极短宽限期，避免同一批动作中紧随 5403 的后续动作让窗口刚显示就被收回。
-                if (_remoteOpen && playerId == _remoteActorId &&
-                    DateTime.UtcNow >= _remoteGraceUntil) CloseRemote();
-            } catch (Exception ex) {
-                SdkLog.Warn("EmmaCardSelect", "处理选牌动作失败：" + ex.Message);
+                // 已安装的包装可能仍在另一 Mod 的调用链中；不再重复安装。
+                SetRawFallback(true);
+                return;
+            }
+            int generation = Generation();
+            var original = current;
+            PredictActionS2CRPC.OnPredictActionS2CServerDelegate wrapper = (model, err, dispatch) => {
+                if (!_disposed && err == 0) {
+                    try { ObservePredict(model, generation); } catch (Exception) { }
+                }
+                return original(model, err, dispatch);
+            };
+            _predictRpc = rpc;
+            _predictOriginal = original;
+            _predictWrapper = wrapper;
+            rpc.OnPredictActionS2CServerCallBackAsync = wrapper;
+            SetRawFallback(false);
+            SdkLog.Info(Tag, "1002 动作观察已安装（保留原版回调）。" );
+        }
+
+        private void EnsureResult(SelectCardS2CRPC rpc, CardLogic owner) {
+            if (rpc == null) return;
+            if (!ReferenceEquals(_resultRpc, rpc)) DetachResult();
+            var current = rpc.OnSelectCardS2CServerCallBackAsync;
+            if (current == null || current == _resultWrapper) return;
+            if (!IsNative(current, owner, "OnSelectCardS2CServerCallBack")) {
+                if (!_resultConflictLogged) {
+                    _resultConflictLogged = true;
+                    SdkLog.Warn(Tag, "5404 回调已被包装；保留其他 Mod，使用后续动作和超时关闭。" );
+                }
+                return;
+            }
+            int generation = Generation();
+            var original = current;
+            SelectCardS2CRPC.OnSelectCardS2CServerDelegate wrapper = (model, err, dispatch) => {
+                if (!_disposed && err == 0 && model != null) {
+                    try { Enqueue(new Observation { Type = Kind.Result, Generation = generation, PlayerId = model.PlayerId }); }
+                    catch (Exception) { }
+                }
+                return original(model, err, dispatch);
+            };
+            _resultRpc = rpc;
+            _resultOriginal = original;
+            _resultWrapper = wrapper;
+            rpc.OnSelectCardS2CServerCallBackAsync = wrapper;
+            SdkLog.Info(Tag, "5404 选牌完成观察已安装。" );
+        }
+
+        private void EnsureStart(ActionStartNotifyS2CRPC rpc, BattleLogic owner) {
+            if (rpc == null) return;
+            if (!ReferenceEquals(_startRpc, rpc)) DetachStart();
+            var current = rpc.OnActionStartNotifyS2CServerCallBackAsync;
+            if (current == null || current == _startWrapper) return;
+            if (!IsNative(current, owner, "OnActionStartNotifyS2CServerCallBack")) {
+                if (!_startConflictLogged) {
+                    _startConflictLogged = true;
+                    SdkLog.Warn(Tag, "1026 回调已被包装；保留其他 Mod，使用后续动作和超时关闭。" );
+                }
+                return;
+            }
+            int generation = Generation();
+            var original = current;
+            ActionStartNotifyS2CRPC.OnActionStartNotifyS2CServerDelegate wrapper = (model, err, dispatch) => {
+                if (!_disposed && err == 0 && model != null) {
+                    try { Enqueue(new Observation { Type = Kind.Start, Generation = generation, PlayerId = model.PlayerId }); }
+                    catch (Exception) { }
+                }
+                return original(model, err, dispatch);
+            };
+            _startRpc = rpc;
+            _startOriginal = original;
+            _startWrapper = wrapper;
+            rpc.OnActionStartNotifyS2CServerCallBackAsync = wrapper;
+            SdkLog.Info(Tag, "1026 玩家行动开始观察已安装。" );
+        }
+
+        private void Unhook() { DetachPredict(); DetachResult(); DetachStart(); }
+        private void DetachPredict() {
+            if (_predictRpc != null && _predictWrapper != null &&
+                _predictRpc.OnPredictActionS2CServerCallBackAsync == _predictWrapper)
+                _predictRpc.OnPredictActionS2CServerCallBackAsync = _predictOriginal;
+            _predictRpc = null; _predictWrapper = null; _predictOriginal = null;
+        }
+        private void DetachResult() {
+            if (_resultRpc != null && _resultWrapper != null &&
+                _resultRpc.OnSelectCardS2CServerCallBackAsync == _resultWrapper)
+                _resultRpc.OnSelectCardS2CServerCallBackAsync = _resultOriginal;
+            _resultRpc = null; _resultWrapper = null; _resultOriginal = null;
+        }
+        private void DetachStart() {
+            if (_startRpc != null && _startWrapper != null &&
+                _startRpc.OnActionStartNotifyS2CServerCallBackAsync == _startWrapper)
+                _startRpc.OnActionStartNotifyS2CServerCallBackAsync = _startOriginal;
+            _startRpc = null; _startWrapper = null; _startOriginal = null;
+        }
+
+        private void Drain(GameLogicManager game, RoomInfo room) {
+            List<Observation> work;
+            int dropped;
+            lock (_gate) {
+                if (_queue.Count == 0) return;
+                work = new List<Observation>(_queue);
+                _queue.Clear();
+                dropped = _dropped;
+                _dropped = 0;
+            }
+            if (dropped > 0) {
+                SdkLog.Warn(Tag, "观察队列溢出，已丢弃 " + dropped + " 条旧记录；关闭旧窗口。" );
+                CloseRemote("观察记录不完整");
+            }
+            foreach (var item in work) {
+                if (item.Generation != Generation()) continue;
+                switch (item.Type) {
+                    case Kind.Batch:
+                        if (!_firstBatch) {
+                            _firstBatch = true;
+                            SdkLog.Info(Tag, "已收到第一批 1002 动作，数量=" + (item.Actions?.Count ?? 0));
+                        }
+                        if (item.Actions != null) HandleBatch(game, room, item.Actions);
+                        break;
+                    case Kind.Raw:
+                        if (!_firstRaw) {
+                            _firstRaw = true;
+                            SdkLog.Info(Tag, "SDK RawAction 已收到首条动作（诊断模式）。" );
+                        }
+                        if (item.Id == SelectCardActionId) {
+                            SdkLog.Info(Tag, "RawAction 收到 5403：sn=" + item.Sn + "，player=" + item.PlayerId + "，bytes=" + item.DataLength + "；NotBro 未提供。" );
+                            _recentSelection[item.PlayerId] = DateTime.UtcNow;
+                            _skillPending.Remove(item.PlayerId);
+                        }
+                        break;
+                    case Kind.Skill:
+                        if (!IsRemoteEmma(game, item.PlayerId)) break;
+                        SdkLog.Info(Tag, "已收到其他玩家的 30802 技能广播：player=" + item.PlayerId);
+                        if (!_recentSelection.TryGetValue(item.PlayerId, out var seen) ||
+                            DateTime.UtcNow - seen > TimeSpan.FromSeconds(3))
+                            _skillPending[item.PlayerId] = DateTime.UtcNow.AddSeconds(2);
+                        break;
+                    case Kind.Result:
+                        if (IsRemoteEmma(game, item.PlayerId)) {
+                            SdkLog.Info(Tag, "收到 5404 选牌完成：player=" + item.PlayerId);
+                            if (item.PlayerId == _actor) CloseRemote("选牌完成");
+                        }
+                        break;
+                    case Kind.Start:
+                        if (item.PlayerId == _actor) CloseRemote("该玩家开始行动（1026）");
+                        break;
+                }
             }
         }
 
-        private static bool IsSelf(long playerId) {
-            try {
-                GameLogicManager game = GameLogicManager.inst;
-                BattlePlayerData? self = game.battle?.GetSelfPlayerData();
-                if (self != null && self.player.Id == playerId) return true;
-                return game.account.IsSelf(playerId);
-            } catch (Exception) {
-                return false;
+        private void HandleBatch(GameLogicManager game, RoomInfo room, List<ActionSnapshot> actions) {
+            // 仅用后来收到的、此前未观察过的动作作兜底；同批预测动作不关闭刚打开的窗口。
+            long previousActor = _actor;
+            bool closePrevious = false;
+            foreach (var action in actions) {
+                if (action.NotBro || action.Sn <= 0 || !_seenActions.Add(action.Sn)) continue;
+                _seenActionOrder.Enqueue(action.Sn);
+                if (_seenActionOrder.Count > 512) _seenActions.Remove(_seenActionOrder.Dequeue());
+                if (previousActor != 0 && action.PlayerId == previousActor && action.Id != SelectCardActionId)
+                    closePrevious = true;
             }
-        }
-
-        private async void ShowRemoteWindowAsync(long sn, long playerId, byte[] data, int generation) {
-            try {
-                DateTime deadline = DateTime.UtcNow + ReadyTimeout;
-                while (generation == _generation && DateTime.UtcNow < deadline) {
-                    if (!GameLogicManager.hasInstance || !UIManager.hasInstance) return;
-                    BattleLogic? battle = GameLogicManager.inst.battle;
-                    if (battle == null) return;
-                    if (battle.clientFinishReady) break;
-                    await UniTask.Yield();
-                }
-                if (generation != _generation) return;
-                if (!GameLogicManager.hasInstance || !UIManager.hasInstance) return;
-                GameLogicManager game = GameLogicManager.inst;
-                if (IsSelf(playerId)) return;
-
-                CloseRemote();
-                var action = new party.model.Action {
-                    Id = SelectCardActionId,
-                    Sn = sn,
-                    PlayerId = playerId,
-                    Data = ByteString.CopyFrom(data, 0, data.Length),
-                };
-                LoseCardWindow window = UIManager.inst.loseCard;
-                await window.ShowSelectCard(action);
-                if (generation != _generation || !window.isShowing) {
-                    try { window.HideSelectCard(); } catch (Exception) { }
-                    return;
-                }
-
-                _remoteOpen = true;
-                _remoteSn = sn;
-                _remoteActorId = playerId;
-                _remoteExpire = DateTime.UtcNow + WindowLifetime;
-                _remoteGraceUntil = DateTime.UtcNow.AddSeconds(1);
-                // ShowSelectCard 会注册超时自动提交；非本人客户端只查看，必须取消。
-                try { OperationTimer.CancelOperatTimer(sn); }
-                catch (Exception) { /* 计时器可能已被游戏清理。 */ }
-                if (window.contentPane is UILoseCardWindow view) {
-                    if (view.list_Card != null) view.list_Card.touchable = false;
-                    if (view.btn_Select != null) {
-                        view.btn_Select.touchable = false;
-                        view.btn_Select.grayed = true;
+            if (closePrevious) CloseRemote("该玩家收到下一条动作");
+            foreach (var action in actions) {
+                if (action.Id != SelectCardActionId) continue;
+                if (_seenSelections.Contains(action.Sn)) continue;
+                SdkLog.Info(Tag, "收到 5403：sn=" + action.Sn + "，player=" + action.PlayerId +
+                    "，NotBro=" + action.NotBro + "，bytes=" + action.DataLength);
+                _recentSelection[action.PlayerId] = DateTime.UtcNow;
+                _skillPending.Remove(action.PlayerId);
+                if (action.Sn <= 0) { SdkLog.Warn(Tag, "5403 的操作序号无效。" ); continue; }
+                if (!IsRemoteEmma(game, action.PlayerId)) {
+                    // 本人的原版操作优先；本 Mod 不接管或修改本人窗口。
+                    if (game.account?.IsSelf(action.PlayerId) == true) {
+                        CloseRemote("本人开始选牌");
+                        SdkLog.Info(Tag, "5403 属于本人，保留原版窗口。" );
+                    } else if (game.battle?.GetPlayerDataById(action.PlayerId)?.player?.Hero == null) {
+                        SdkLog.Info(Tag, "5403 的玩家信息未就绪；等待后续广播。" );
+                        continue;
+                    } else {
+                        SdkLog.Info(Tag, "5403 的角色不是 308，不显示。" );
                     }
+                    _seenSelections.Add(action.Sn);
+                    continue;
                 }
-                SdkLog.Info("EmmaCardSelect", "已只读显示选牌窗口：sn=" + sn + "，player=" + playerId);
-            } catch (Exception ex) {
-                try { OperationTimer.CancelOperatTimer(sn); } catch (Exception) { }
+                if (action.NotBro) {
+                    SdkLog.Info(Tag, "5403 标记为 NotBro；不显示该动作的候选数据。" );
+                    _seenSelections.Add(action.Sn);
+                    continue;
+                }
+                if (room._finishSn.Contains(action.Sn)) {
+                    SdkLog.Info(Tag, "5403 已完成，不重新打开。" );
+                    _seenSelections.Add(action.Sn);
+                    continue;
+                }
+                if (action.Data == null || action.Data.Length == 0) {
+                    SdkLog.Info(Tag, "5403 未附带候选数据；保留原版。" );
+                    continue; // 同一 Sn 后续可能收到完整的广播。
+                }
                 try {
-                    if (UIManager.hasInstance) UIManager.inst.loseCard.HideSelectCard();
-                } catch (Exception) { }
-                SdkLog.Warn("EmmaCardSelect", "显示选牌窗口失败：" + ex.Message);
+                    var payload = ByteBuf.ReadObject<SelectCardC2S>(action.Data);
+                    if (payload == null || payload.CardIds.Count == 0) {
+                        SdkLog.Info(Tag, "5403 候选列表为空；保留原版。" );
+                        continue;
+                    }
+                    if (payload.SkillId != 0 && payload.SkillId != ActiveSkillId) {
+                        SdkLog.Info(Tag, "5403 属于其他技能：" + payload.SkillId);
+                        _seenSelections.Add(action.Sn);
+                        continue;
+                    }
+                    var ids = new int[payload.CardIds.Count];
+                    bool complete = true;
+                    for (int i = 0; i < ids.Length; i++) {
+                        ids[i] = payload.CardIds[i];
+                        if (ids[i] <= 0 || ids[i].GetCardConfigure() == null) complete = false;
+                    }
+                    if (!complete) {
+                        SdkLog.Info(Tag, "5403 含未知或掩码牌号；不推测候选牌。" );
+                        continue;
+                    }
+                    _seenSelections.Add(action.Sn);
+                    CloseRemote("新选牌动作");
+                    _actor = action.PlayerId;
+                    _sn = action.Sn;
+                    _cards = ids;
+                    _readyUntil = DateTime.UtcNow + ReadyTimeout;
+                    _expires = DateTime.UtcNow + WindowLifetime;
+                    _presented = false;
+                    SdkLog.Info(Tag, "5403 候选数据有效，共 " + ids.Length + " 张，等待只读界面。" );
+                } catch (Exception ex) {
+                    SdkLog.Warn(Tag, "5403 解析失败：" + ex.GetType().Name + "：" + ex.Message);
+                }
             }
         }
 
-        private void CloseRemote() {
-            bool open = _remoteOpen;
-            _remoteOpen = false;
-            _remoteSn = 0;
-            _remoteActorId = 0;
-            _remoteGraceUntil = DateTime.MinValue;
-            if (!open || !UIManager.hasInstance) return;
-            LoseCardWindow window = UIManager.inst.loseCard;
-            try { window.HideSelectCard(); }
-            catch (Exception) { /* 场景切换时窗口可能已被销毁。 */ }
-            try {
-                if (window.contentPane is UILoseCardWindow view) {
-                    if (view.list_Card != null) view.list_Card.touchable = true;
-                    if (view.btn_Select != null) {
-                        view.btn_Select.touchable = true;
-                        view.btn_Select.grayed = false;
+        private static bool IsRemoteEmma(GameLogicManager game, long playerId) {
+            if (playerId == 0 || game.account == null || game.account.IsSelf(playerId)) return false;
+            var player = game.battle?.GetPlayerDataById(playerId)?.player;
+            return player?.Hero?.HeroId == HeroId;
+        }
+
+        private void CheckSkillDiagnostics(DateTime now) {
+            if (_skillPending.Count == 0) return;
+            var done = new List<long>();
+            foreach (var pair in _skillPending) {
+                if (now < pair.Value) continue;
+                SdkLog.Warn(Tag, "收到 30802 技能广播后 2 秒内未观察到该玩家的 5403：player=" + pair.Key +
+                    "。可能未向本机发送，或 1002 观察未生效；不会构造虚假候选牌。" );
+                done.Add(pair.Key);
+            }
+            foreach (long player in done) _skillPending.Remove(player);
+        }
+
+        private void UpdateWindow(GameLogicManager game, RoomInfo room, DateTime now) {
+            if (_actor == 0 || _cards == null) return;
+            if (now >= _expires) { CloseRemote("30 秒保护超时"); return; }
+            if (room._finishSn.Contains(_sn)) { CloseRemote("动作已完成"); return; }
+            if (!IsRemoteEmma(game, _actor)) { CloseRemote("角色或玩家状态变化"); return; }
+            if (UIManager.hasInstance) {
+                // 不读取 loseCard 属性（它会懒创建共享窗口），也不修改本人的原版窗口。
+                foreach (var window in UIManager.inst.propUpWindows) {
+                    if (window is LoseCardWindow && window.isShowing) {
+                        CloseRemote("本人原版选牌或弃牌窗口已打开"); return;
                     }
                 }
-            } catch (Exception) { /* 控件已销毁。 */ }
+            }
+            if (!_presented) {
+                if (!UIManager.hasInstance || !game.battle.clientFinishReady || game.battle.GetSelfPlayerData() == null) {
+                    if (now >= _readyUntil) CloseRemote("界面未就绪（8 秒超时）");
+                    return;
+                }
+                _view.Show(_cards);
+                _presented = true;
+                SdkLog.Info(Tag, "已显示独立只读选牌窗口：sn=" + _sn + "，player=" + _actor);
+            }
+        }
+
+        private void CloseRemote(string reason) {
+            long sn = _sn;
+            _actor = _sn = 0;
+            _cards = null;
+            _presented = false;
+            _view.Close();
+            if (sn != 0) SdkLog.Info(Tag, "已关闭只读选牌：sn=" + sn + "，原因=" + reason);
         }
     }
 }

@@ -1,0 +1,153 @@
+#nullable enable
+using System;
+using System.Text;
+using CesiumLoader.SDK.Logging;
+using Cysharp.Threading.Tasks;
+using FairyGUI;
+using GameLogic;
+using UI;
+using UnityEngine;
+
+namespace EmmaCardSelect.Features {
+    /// <summary>独立展示，不使用 LoseCardWindow.ShowSelectCard，也不注册任何操作计时器。</summary>
+    internal sealed class RemoteSelectionView : IDisposable {
+        private const string Tag = "EmmaCardSelect";
+        private GComponent? _root;
+        private int[]? _cards;
+        private bool _loading;
+        private bool _disposed;
+
+        internal void Show(int[] cards) {
+            Close();
+            if (_disposed || cards.Length == 0) return;
+            _cards = (int[])cards.Clone();
+            if (TryShowNative(_cards)) return;
+            ShowText(_cards);
+            if (!_loading) LoadNativeAsync().Forget();
+        }
+
+        // 先给出可读的候选列表，原版资源完成加载后再替换；关闭后不会由异步回调重开。
+        private async UniTask LoadNativeAsync() {
+            _loading = true;
+            try {
+                if (UIPackage.GetByName("LoseCard") == null)
+                    await UIPackage.AddPackageAsync("LoseCard", string.Empty);
+                if (_disposed || _cards == null) return;
+                TryShowNative(_cards);
+            } catch (Exception ex) {
+                SdkLog.Warn(Tag, "原版选牌资源加载失败，保留文字列表：" + ex.Message);
+            } finally {
+                _loading = false;
+            }
+        }
+
+        private bool TryShowNative(int[] cards) {
+            if (UIPackage.GetByName("LoseCard") == null) return false;
+            UILoseCardWindow? view = null;
+            try {
+                view = UILoseCardWindow.CreateInstance();
+                if (view == null || view.type == null || view.list_Card == null || view.txt_CardNum == null) {
+                    view?.Dispose();
+                    return false;
+                }
+                var root = GRoot.inst;
+                view.type.selectedIndex = 4;
+                view.touchable = false;
+                view.opaque = false;
+                view.list_Card.touchable = false;
+                Disable(view.btn_Lose); Disable(view.btn_Cancel); Disable(view.btn_Bestow);
+                Disable(view.btn_Mix); Disable(view.btn_Sure); Disable(view.btn_Select);
+                view.txt_CardNum.text = "樱羽艾玛选牌（只读） · " + cards.Length + " 张";
+                view.list_Card.itemRenderer = (index, item) => {
+                    if (item is UILoseCard_Button_Large button && index >= 0 && index < cards.Length) {
+                        button.InitDate(index, new HandCardData(cards[index], index, 0));
+                        button.selectedStatus.selectedIndex = 0;
+                        button.touchable = false;
+                        if (button.com_Card != null) button.com_Card.touchable = false;
+                    }
+                };
+                view.SetSize(root.width, root.height);
+                view.SetXY(0, 0);
+                view.sortingOrder = UIHelper.GetWindowConfig(UIWindowType.LoseCard).Layer;
+                root.AddChild(view);
+                view.list_Card.numItems = cards.Length;
+                Replace(view);
+                return true;
+            } catch (Exception ex) {
+                if (view != null) DisposeView(view);
+                SdkLog.Warn(Tag, "原版选牌样式无法创建，改用文字列表：" + ex.Message);
+                return false;
+            }
+        }
+
+        private static void Disable(GButton? button) {
+            if (button == null) return;
+            button.touchable = false;
+            button.visible = false;
+        }
+
+        private void ShowText(int[] cards) {
+            var root = GRoot.inst;
+            var panel = new GComponent { touchable = false, opaque = false };
+            try {
+                float width = Math.Min(520f, Math.Max(100f, root.width - 40f));
+                var lines = new StringBuilder("樱羽艾玛选牌（只读）\n");
+                foreach (int id in cards) {
+                    var config = id.GetCardConfigure();
+                    string name = config?.NameID.GetLocal(UIStringType.Card) ?? "卡牌";
+                    lines.Append('\n').Append(name);
+                }
+                float height = Math.Min(root.height - 40f, 76f + cards.Length * 32f);
+                panel.SetSize(width, Math.Max(60f, height));
+                var bg = new GGraph { touchable = false };
+                bg.DrawRect(panel.width, panel.height, 2, new Color(0.83f, 0.71f, 0.42f), new Color(0.10f, 0.13f, 0.19f, 0.94f));
+                panel.AddChild(bg);
+                var label = new GTextField { touchable = false, UBBEnabled = true };
+                var format = label.textFormat;
+                format.size = 24;
+                format.color = Color.white;
+                label.textFormat = format;
+                label.autoSize = AutoSizeType.None;
+                label.SetSize(panel.width - 32f, panel.height - 24f);
+                label.SetXY(16f, 12f);
+                label.text = lines.ToString();
+                panel.AddChild(label);
+                panel.SetXY(Math.Max(0f, root.width - panel.width - 20f), Math.Max(0f, (root.height - panel.height) / 2f));
+                panel.sortingOrder = UIHelper.GetWindowConfig(UIWindowType.LoseCard).Layer;
+                root.AddChild(panel);
+                Replace(panel);
+            } catch {
+                DisposeView(panel);
+                throw;
+            }
+        }
+
+        private void Replace(GComponent view) {
+            var old = _root;
+            _root = view;
+            if (old != null) DisposeView(old);
+        }
+
+        internal void Close() {
+            _cards = null;
+            var old = _root;
+            _root = null;
+            if (old != null) DisposeView(old);
+        }
+
+        private static void DisposeView(GComponent view) {
+            try {
+                if (!view.isDisposed) {
+                    view.RemoveFromParent();
+                    view.Dispose();
+                }
+            } catch (Exception) { /* 场景切换可能已销毁控件。 */ }
+        }
+
+        public void Dispose() {
+            _disposed = true;
+            Close();
+            // LoseCard 是游戏共享资源包，不能在此卸载。
+        }
+    }
+}
