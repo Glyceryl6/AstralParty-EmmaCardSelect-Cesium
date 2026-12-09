@@ -1,0 +1,10 @@
+{
+  "id": "EmmaCardSelect",
+  "name": "樱羽艾玛选牌显示",
+  "version": "1.0.0",
+  "author": "Glyceryl6",
+  "description": "其他玩家使用樱羽艾玛（308）主动技能时，在本机只读显示她的选牌窗口，并在她开始行动时自动关闭。",
+  "permissions": 9,
+  "sdkVersion": "4.2.2",
+  "dependencies": []
+}
