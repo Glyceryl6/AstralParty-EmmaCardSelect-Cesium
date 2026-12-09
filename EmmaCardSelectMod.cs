@@ -7,7 +7,7 @@ namespace EmmaCardSelect {
         private EmmaCardSelectService? _service;
 
         public override string Name => "EmmaCardSelect";
-        public override string Version => "1.0.1";
+        public override string Version => "1.0.2";
         public override string Author => "Glyceryl6";
         public override string Description =>
             "查看其他玩家使用樱羽艾玛主动技能时已收到的选牌信息，并在选牌结束或她开始行动后自动收起。";

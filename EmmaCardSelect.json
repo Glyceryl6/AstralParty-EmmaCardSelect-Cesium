@@ -1,7 +1,7 @@
 {
   "id": "EmmaCardSelect",
   "name": "樱羽艾玛选牌显示",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "Glyceryl6",
   "description": "查看其他玩家使用樱羽艾玛主动技能时已收到的选牌信息，并在选牌结束或她开始行动后自动收起。",
   "permissions": 9,
