@@ -14,13 +14,15 @@ namespace EmmaCardSelect.Features {
         private const string Tag = "EmmaCardSelect";
         private GComponent? _root;
         private int[]? _cards;
+        private string? _targetName;
         private bool _loading;
         private bool _disposed;
 
-        internal bool Show(int[] cards) {
+        internal bool Show(int[] cards, string? targetName) {
             Close();
             if (_disposed || cards == null || cards.Length == 0) return false;
             _cards = (int[])cards.Clone();
+            _targetName = targetName;
             try {
                 if (TryShowNative(_cards)) {
                     SdkLog.Info(Tag, "只读选牌窗口已使用原版 LoseCard 卡牌界面显示：cards=" + _cards.Length);
@@ -76,7 +78,7 @@ namespace EmmaCardSelect.Features {
                 Disable(view.btn_Mix); Disable(view.btn_Sure); Disable(view.btn_Select);
                 view.SetSize(root.width, root.height);
                 view.SetXY(0, 0);
-                ConfigureTitle(view, cards.Length);
+                ConfigureTitle(view, _targetName);
                 view.list_Card.itemRenderer = (index, item) => {
                     if (item is UILoseCard_Button_Large button && index >= 0 && index < cards.Length) {
                         button.InitDate(index, new HandCardData(cards[index], index, 0));
@@ -100,7 +102,7 @@ namespace EmmaCardSelect.Features {
 
         // 原版 txt_CardNum 只为“0/1”一类计数预留了很窄的区域。
         // 远端只读标题需要更宽的单行区域，因此保留原位置中心，扩宽、缩小字号并略微下移。
-        private static void ConfigureTitle(UILoseCardWindow view, int cardCount) {
+        private static void ConfigureTitle(UILoseCardWindow view, string? targetName) {
             var title = view.txt_CardNum;
             float originalX = title.x;
             float originalY = title.y;
@@ -120,6 +122,7 @@ namespace EmmaCardSelect.Features {
             float maxY = Math.Max(0f, view.height - titleHeight - 16f);
             float titleY = Mathf.Clamp(originalY + verticalOffset, 0f, maxY);
 
+            title.UBBEnabled = true;
             title.autoSize = AutoSizeType.None;
             title.singleLine = true;
             title.align = AlignType.Center;
@@ -130,7 +133,7 @@ namespace EmmaCardSelect.Features {
             var format = title.textFormat;
             format.size = (int)titleFontSize;
             title.textFormat = format;
-            title.text = "樱羽艾玛选牌（只读） · " + cardCount + " 张";
+            title.text = EmmaSelectionText.Title(targetName);
 
             SdkLog.Info(Tag, "选牌标题布局已调整：字号=" + titleFontSize +
                 "，宽度=" + titleWidth + "，Y=" + originalY + "→" + title.y);
@@ -147,7 +150,7 @@ namespace EmmaCardSelect.Features {
             var panel = new GComponent { touchable = false, opaque = false };
             try {
                 float width = Math.Min(520f, Math.Max(100f, root.width - 40f));
-                var lines = new StringBuilder("樱羽艾玛选牌（只读）\n");
+                var lines = new StringBuilder(EmmaSelectionText.Title(_targetName)).Append('\n');
                 foreach (int id in cards) {
                     var config = id.GetCardConfigure();
                     string name = config?.NameID.GetLocal(UIStringType.Card) ?? "卡牌";
@@ -160,7 +163,7 @@ namespace EmmaCardSelect.Features {
                 panel.AddChild(bg);
                 var label = new GTextField { touchable = false, UBBEnabled = true };
                 var format = label.textFormat;
-                format.size = 24;
+                format.size = 20;
                 format.color = Color.white;
                 label.textFormat = format;
                 label.autoSize = AutoSizeType.None;
@@ -186,6 +189,7 @@ namespace EmmaCardSelect.Features {
 
         internal void Close() {
             _cards = null;
+            _targetName = null;
             var old = _root;
             _root = null;
             if (old != null) DisposeView(old);

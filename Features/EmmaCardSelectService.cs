@@ -46,6 +46,7 @@ namespace EmmaCardSelect.Features {
         private long _roomStart;
         private long _actor;
         private long _sn;
+        private long _targetId;
         private int[]? _cards;
         private DateTime _expires;
         private DateTime _readyUntil;
@@ -489,6 +490,7 @@ namespace EmmaCardSelect.Features {
                 CloseRemote("新选牌动作");
                 _actor = item.PlayerId;
                 _sn = item.Sn;
+                _targetId = payload.TargetPlayerId;
                 _cards = ids;
                 _readyUntil = DateTime.UtcNow + ReadyTimeout;
                 _expires = DateTime.UtcNow + WindowLifetime;
@@ -591,6 +593,7 @@ namespace EmmaCardSelect.Features {
                     CloseRemote("新选牌动作");
                     _actor = action.PlayerId;
                     _sn = action.Sn;
+                    _targetId = payload.TargetPlayerId;
                     _cards = ids;
                     _readyUntil = DateTime.UtcNow + ReadyTimeout;
                     _expires = DateTime.UtcNow + WindowLifetime;
@@ -645,7 +648,8 @@ namespace EmmaCardSelect.Features {
                     return;
                 }
                 SdkLog.Info(Tag, "准备创建只读窗口：sn=" + _sn + "，候选数量=" + _cards.Length);
-                if (!_view.Show(_cards)) {
+                var targetName = _targetId == 0 ? null : EmmaSelectionText.CharacterName(game.battle.GetPlayerDataById(_targetId));
+                if (!_view.Show(_cards, targetName)) {
                     if (!_readyWaitLogged) {
                         _readyWaitLogged = true;
                         SdkLog.Warn(Tag, "只读窗口创建失败，将继续重试：sn=" + _sn);
@@ -661,7 +665,7 @@ namespace EmmaCardSelect.Features {
 
         private void CloseRemote(string reason) {
             long sn = _sn;
-            _actor = _sn = 0;
+            _actor = _sn = _targetId = 0;
             _cards = null;
             _presented = false;
             _readyWaitLogged = false;
