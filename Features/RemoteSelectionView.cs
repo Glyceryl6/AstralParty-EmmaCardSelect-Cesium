@@ -73,7 +73,8 @@ namespace EmmaCardSelect.Features {
                 view.opaque = false;
                 view.list_Card.visible = true;
                 view.list_Card.touchable = false;
-                view.txt_CardNum.visible = true;
+                view.txt_CardNum.visible = false;
+                view.txt_CardNum.text = string.Empty;
                 Disable(view.btn_Lose); Disable(view.btn_Cancel); Disable(view.btn_Bestow);
                 Disable(view.btn_Mix); Disable(view.btn_Sure); Disable(view.btn_Select);
                 view.SetSize(root.width, root.height);
@@ -90,6 +91,7 @@ namespace EmmaCardSelect.Features {
                 view.sortingOrder = UIHelper.GetWindowConfig(UIWindowType.LoseCard).Layer;
                 root.AddChild(view);
                 view.list_Card.numItems = cards.Length;
+                ConfigureTitle(view, _titleText ?? "樱羽艾玛正在给队友选牌");
                 Replace(view);
                 return true;
             } catch (Exception ex) {
@@ -102,42 +104,46 @@ namespace EmmaCardSelect.Features {
 
         // 原版 txt_CardNum 只为“0/1”一类计数预留了很窄的区域。
         // 远端只读标题需要更宽的单行区域，因此保留原位置中心，扩宽、缩小字号并略微下移。
+        // 原版 txt_CardNum 的父容器只为“0/1”一类计数预留了窄区域，
+        // 扩大原控件仍会被父容器裁切。隐藏原控件，在全屏 view 根节点创建独立标题。
         private static void ConfigureTitle(UILoseCardWindow view, string titleText) {
-            var title = view.txt_CardNum;
-            float originalX = title.x;
-            float originalY = title.y;
-            float originalWidth = title.width;
-            float originalHeight = title.height;
-            float originalCenterX = originalX + originalWidth * 0.5f;
+            var original = view.txt_CardNum;
+            Vector2 originalTopLeft;
+            try { originalTopLeft = view.GlobalToLocal(original.LocalToGlobal(Vector2.zero)); }
+            catch (Exception) { originalTopLeft = new Vector2(original.x, original.y); }
 
-            const float sideMargin = 32f;
-            // 以原版资源实际字号为基准，只缩小约 15%，而非固定成 20。
-            int originalFontSize = title.textFormat.size;
-            int titleFontSize = originalFontSize > 0 ? Math.Max(1, (int)Math.Round(originalFontSize * 0.85f)) : 28;
-            const float verticalOffset = 24f;
-            float availableWidth = Math.Max(120f, view.width - sideMargin * 2f);
-            float titleWidth = Math.Min(availableWidth, Math.Max(originalWidth, 800f));
-            float titleHeight = Math.Max(originalHeight, titleFontSize + 12f);
-            float maxX = Math.Max(sideMargin, view.width - titleWidth - sideMargin);
-            float titleX = Mathf.Clamp(originalCenterX - titleWidth * 0.5f, sideMargin, maxX);
-            float maxY = Math.Max(0f, view.height - titleHeight - 16f);
-            float titleY = Mathf.Clamp(originalY + verticalOffset, 0f, maxY);
+            int originalFontSize = original.textFormat.size;
+            int titleFontSize = originalFontSize > 0
+                ? Math.Max(20, (int)Math.Round(originalFontSize * 0.85f))
+                : 28;
+            original.visible = false;
+            original.text = string.Empty;
 
-            title.UBBEnabled = true;
-            title.autoSize = AutoSizeType.None;
-            title.singleLine = true;
-            title.align = AlignType.Center;
-            title.verticalAlign = VertAlignType.Middle;
-            title.SetSize(titleWidth, titleHeight);
-            title.SetXY(titleX, titleY);
-
-            var format = title.textFormat;
+            var title = new GTextField {
+                touchable = false,
+                UBBEnabled = true,
+                autoSize = AutoSizeType.None,
+                singleLine = true,
+                align = AlignType.Center,
+                verticalAlign = VertAlignType.Middle
+            };
+            var format = original.textFormat;
             format.size = titleFontSize;
             title.textFormat = format;
-            title.text = titleText;
 
-            SdkLog.Info(Tag, "选牌标题布局已调整：字号=" + originalFontSize + "→" + titleFontSize +
-                "，宽度=" + titleWidth + "，Y=" + originalY + "→" + title.y);
+            float sideMargin = Math.Max(24f, Math.Min(64f, view.width * 0.035f));
+            float titleWidth = Math.Max(240f, view.width - sideMargin * 2f);
+            float titleHeight = Math.Max(68f, original.height + 36f);
+            float preferredY = Math.Max(originalTopLeft.y + 88f, view.height * 0.12f);
+            float maxY = Math.Max(0f, view.height - titleHeight - 12f);
+            float titleY = Mathf.Clamp(preferredY, 0f, maxY);
+            title.SetSize(titleWidth, titleHeight);
+            title.SetXY((view.width - titleWidth) * 0.5f, titleY);
+            title.text = titleText;
+            view.AddChild(title);
+
+            SdkLog.Info(Tag, "选牌标题已改用独立全宽文本：字号=" + originalFontSize + "→" + titleFontSize +
+                "，宽度=" + titleWidth + "，Y=" + originalTopLeft.y + "→" + titleY);
         }
 
         private static void Disable(GButton? button) {
@@ -150,7 +156,7 @@ namespace EmmaCardSelect.Features {
             var root = GRoot.inst;
             var panel = new GComponent { touchable = false, opaque = false };
             try {
-                float width = Math.Min(520f, Math.Max(100f, root.width - 40f));
+                float width = Math.Min(960f, Math.Max(240f, root.width - 48f));
                 var lines = new StringBuilder(_titleText ?? "樱羽艾玛 正在选牌").Append('\n');
                 foreach (int id in cards) {
                     var config = id.GetCardConfigure();
@@ -172,7 +178,7 @@ namespace EmmaCardSelect.Features {
                 label.SetXY(16f, 12f);
                 label.text = lines.ToString();
                 panel.AddChild(label);
-                panel.SetXY(Math.Max(0f, root.width - panel.width - 20f), Math.Max(0f, (root.height - panel.height) / 2f));
+                panel.SetXY(Math.Max(0f, (root.width - panel.width) / 2f), Math.Max(0f, root.height * 0.18f));
                 panel.sortingOrder = UIHelper.GetWindowConfig(UIWindowType.LoseCard).Layer;
                 root.AddChild(panel);
                 Replace(panel);
