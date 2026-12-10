@@ -42,6 +42,7 @@ namespace EmmaCardSelect.Features {
         private int _dropped;
         private bool _rawFallback;
         private bool _announcePrepareGift;
+        private bool _announceCandidates;
         private bool _predictConflictLogged;
         private bool _resultConflictLogged;
         private bool _startConflictLogged;
@@ -116,7 +117,10 @@ namespace EmmaCardSelect.Features {
             catch (Exception ex) { SdkLog.Warn(Tag, "SDK 事件维护启动失败：" + ex.Message); }
         }
 
-        internal void Configure(bool announcePrepareGift) => _announcePrepareGift = announcePrepareGift;
+        internal void Configure(bool announcePrepareGift, bool announceCandidates) {
+            _announcePrepareGift = announcePrepareGift;
+            _announceCandidates = announceCandidates;
+        }
 
         internal void Reset() {
             lock (_gate) {
@@ -521,7 +525,7 @@ namespace EmmaCardSelect.Features {
         }
 
         // 本人选牌的 5403 已携带服务器确认的收牌对象，不必在选择目标之前猜测。
-        // 两种观察入口共用 Sn 去重；只发游戏原有的 40020 短语，不发送候选牌信息。
+        // 两种观察入口共用 Sn 去重；准备发牌和候选牌快捷短语分别受配置控制。
         private void HandleOwnSelection(GameLogicManager game, RoomInfo room, long playerId, long sn, byte[]? data) {
             if (sn <= 0 || _seenSelections.Contains(sn) || game.account?.IsSelf(playerId) != true) return;
             if (room._finishSn.Contains(sn)) { _seenSelections.Add(sn); return; }
@@ -542,31 +546,88 @@ namespace EmmaCardSelect.Features {
                 if (payload.TargetPlayerId == 0 || payload.CardIds.Count == 0) return;
                 // 消费动作后才调用聊天；冷却阻止或发生异常时也不自动重发。
                 _seenSelections.Add(sn);
-                if (!_announcePrepareGift || !game.battle.clientFinishReady || game.communicate == null ||
+                if (!_announcePrepareGift && !_announceCandidates) return;
+                if (game.battle == null || !game.battle.clientFinishReady || game.communicate == null ||
                     game.replay?.Session?.IsReplay == true || game.watch?.PlayerIsWatcher() == true ||
-                    !NetManager.hasInstance || NetManager.inst.RPC?.PlayerChatC2S == null) return;
+                    !NetManager.hasInstance) return;
                 if (!IsTeammateRecipient(game, payload.TargetPlayerId)) return;
-                if (!StaticConfigure.Chat.MarkDict.ContainsKey(PrepareGiftMarkId)) {
-                    SdkLog.Warn(Tag, "原版准备发牌短语 40020 不可用，已跳过。");
-                    return;
-                }
-                var receivers = new List<long>();
-                foreach (var teammate in game.battle.PlayerDatas) {
-                    if (teammate?.player == null || teammate.characterType != CharacterType.Hero ||
-                        teammate.player.Id == playerId || teammate.player.TeamId != self.player.TeamId ||
-                        teammate.player.OffLine || teammate.player.IsBot) continue;
-                    if (!receivers.Contains(teammate.player.Id)) receivers.Add(teammate.player.Id);
-                }
-                if (receivers.Count == 0) return;
-                var message = new BattlePlayerMarkMessage(self, payload.TargetPlayerId, PrepareGiftMarkId);
-                if (string.IsNullOrEmpty(message.shortInfo) || string.IsNullOrEmpty(message.SendMsg)) return;
-                // 原版定向聊天入口：仅指定同队真人玩家；保留默认 CD_CHECK，不绕过聊天限制。
-                game.communicate.RequestPlayerChatC2S(message, receivers);
-                SdkLog.Info(Tag, "准备发牌短语 40020 已交给原版队伍聊天接口：sn=" + sn +
-                    "，target=" + payload.TargetPlayerId + "，接收人数=" + receivers.Count + "（是否发送由原版冷却决定）。");
+
+                // 优先发送候选牌信息；使用原版 BattleCardMessage/ChatMapMarkers 标记通道。
+                if (_announceCandidates) TryAnnounceCandidateCards(game, self, payload, sn);
+                if (_announcePrepareGift) TrySendPrepareGift(game, self, payload, sn);
             } catch (Exception ex) {
-                SdkLog.Warn(Tag, "本人选牌或准备发牌提示处理失败：" + ex.GetType().Name + "：" + ex.Message);
+                SdkLog.Warn(Tag, "本人选牌或发牌提示处理失败：" + ex.GetType().Name + "：" + ex.Message);
             }
+        }
+
+        private void TryAnnounceCandidateCards(GameLogicManager game, BattlePlayerData self,
+            SelectCardC2S payload, long sn) {
+            if (game.communicate == null || !NetManager.hasInstance ||
+                NetManager.inst.RPC?.ChatMapMarkersC2S == null) {
+                SdkLog.Warn(Tag, "原版候选牌标记聊天不可用，已跳过：sn=" + sn);
+                return;
+            }
+
+            // 只统计本次 5403 的候选牌，绝不叠加自己手牌容器中的数量。
+            var order = new List<int>();
+            var counts = new Dictionary<int, int>();
+            foreach (int cardId in payload.CardIds) {
+                if (cardId <= 0) continue;
+                if (!counts.ContainsKey(cardId)) {
+                    counts[cardId] = 0;
+                    order.Add(cardId);
+                }
+                counts[cardId]++;
+            }
+            if (order.Count == 0) return;
+
+            int sent = 0;
+            foreach (int cardId in order) {
+                int cardCount = counts[cardId];
+                try {
+                    var message = new BattleCardMessage(self, cardId, cardCount);
+                    if (string.IsNullOrEmpty(message.shortInfo) || string.IsNullOrEmpty(message.SendMsg)) continue;
+                    // 原版按数量选择 40018（单张）/40019（有多张相同）快捷短语。
+                    int markId = BattleCardMessage.GetMarkIdByCardCount(cardCount);
+                    if (!StaticConfigure.Chat.MarkDict.ContainsKey(markId)) {
+                        SdkLog.Warn(Tag, "原版候选牌短语 " + markId + " 不可用，已跳过该组：card=" + cardId);
+                        continue;
+                    }
+                    // 候选牌可能有 3 个不同牌名；绕过客户端聊天 CD，保证整组一次送达。
+                    game.communicate.RequestSendMessageC2S(message, markId, CD_CHECK: false);
+                    sent++;
+                } catch (Exception ex) {
+                    SdkLog.Warn(Tag, "候选牌快捷短语构建失败：card=" + cardId + "，count=" + cardCount +
+                        "：" + ex.Message);
+                }
+            }
+            SdkLog.Info(Tag, "候选牌快捷短语已发送 " + sent + "/" + order.Count + " 组：sn=" + sn +
+                "，候选 " + payload.CardIds.Count + " 张，目标=" + payload.TargetPlayerId +
+                "（仅统计候选牌，不叠加自己手牌）。" );
+        }
+
+        private void TrySendPrepareGift(GameLogicManager game, BattlePlayerData self,
+            SelectCardC2S payload, long sn) {
+            if (game.communicate == null || !NetManager.hasInstance ||
+                NetManager.inst.RPC?.PlayerChatC2S == null) return;
+            if (!StaticConfigure.Chat.MarkDict.ContainsKey(PrepareGiftMarkId)) {
+                SdkLog.Warn(Tag, "原版准备发牌短语 40020 不可用，已跳过。");
+                return;
+            }
+            var receivers = new List<long>();
+            foreach (var teammate in game.battle.PlayerDatas) {
+                if (teammate?.player == null || teammate.characterType != CharacterType.Hero ||
+                    teammate.player.Id == self.player.Id || teammate.player.TeamId != self.player.TeamId ||
+                    teammate.player.OffLine || teammate.player.IsBot) continue;
+                if (!receivers.Contains(teammate.player.Id)) receivers.Add(teammate.player.Id);
+            }
+            if (receivers.Count == 0) return;
+            var message = new BattlePlayerMarkMessage(self, payload.TargetPlayerId, PrepareGiftMarkId);
+            if (string.IsNullOrEmpty(message.shortInfo) || string.IsNullOrEmpty(message.SendMsg)) return;
+            // 原版定向聊天入口：仅指定同队真人玩家；保留默认 CD_CHECK，不绕过聊天限制。
+            game.communicate.RequestPlayerChatC2S(message, receivers);
+            SdkLog.Info(Tag, "准备发牌短语 40020 已交给原版队伍聊天接口：sn=" + sn +
+                "，target=" + payload.TargetPlayerId + "，接收人数=" + receivers.Count + "（是否发送由原版冷却决定）。");
         }
 
         private static void LogCandidateNames(SelectCardC2S payload, long sn, string source) {

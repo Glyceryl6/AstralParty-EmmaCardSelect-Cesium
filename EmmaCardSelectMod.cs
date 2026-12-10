@@ -8,6 +8,7 @@ using UnityEngine.SceneManagement;
 namespace EmmaCardSelect {
     public sealed class EmmaCardSelectMod : ModBase {
         private const string AnnounceKey = "chat.announce_prepare_gift";
+        private const string AnnounceCandidatesKey = "chat.announce_candidates";
         private EmmaCardSelectService? _service;
         private ModConfig? _config;
 
@@ -15,7 +16,7 @@ namespace EmmaCardSelect {
         public override string Version => "1.0.7";
         public override string Author => "Glyceryl6";
         public override string Description =>
-            "显示樱羽艾玛的选牌对象和候选牌，提供发牌提示，还可自动向队友发送准备发牌的快捷短语。";
+            "显示樱羽艾玛的选牌对象和候选牌，提供发牌提示，还可自动向队友发送准备发牌或候选牌快捷短语。";
 
         public override void OnInitialize() {
             _service = new EmmaCardSelectService();
@@ -25,14 +26,20 @@ namespace EmmaCardSelect {
                     "自己使用樱羽艾玛主动技能选定队友后，自动向队伍发送‘准备给某角色发牌’（默认关闭）",
                     "自己使用櫻羽艾瑪主動技能選定隊友後，自動向隊伍傳送「準備給某角色發牌」（預設關閉）",
                     "Automatically tell teammates who you plan to give a card to when playing Emma (off by default)"));
+                _config.SetDefault(AnnounceCandidatesKey, false, ConfigDoc.Of(
+                    "自己使用樱羽艾玛主动技能选定队友后，用原版标记短语向队友发送本次候选牌及数量；只统计候选牌，不叠加已有手牌（默认关闭）",
+                    "自己使用櫻羽艾瑪主動技能選定隊友後，用原版標記短語向隊友傳送本次候選牌及數量；只統計候選牌，不疊加已有手牌（預設關閉）",
+                    "When playing Emma and targeting a teammate, announce the current candidate cards and counts via the original mark phrases; candidate-only counts, never added to your existing hand (off by default)"));
                 _config.SaveIfDirty();
                 ReloadConfiguration();
             } catch (Exception ex) {
-                SdkLog.Warn(Name, "配置初始化失败，自动发送准备发牌短语保持关闭：" + ex.Message);
+                SdkLog.Warn(Name, "配置初始化失败，自动发送准备发牌/候选牌短语保持关闭：" + ex.Message);
             }
         }
 
-        private void ReloadConfiguration() => _service?.Configure(_config?.GetBool(AnnounceKey, false) ?? false);
+        private void ReloadConfiguration() => _service?.Configure(
+            _config?.GetBool(AnnounceKey, false) ?? false,
+            _config?.GetBool(AnnounceCandidatesKey, false) ?? false);
 
         public override void OnConfigChanged() => ReloadConfiguration();
 
