@@ -13,7 +13,7 @@ using GameSceneManager = Core.Scene.SceneManager;
 
 namespace EmmaCardSelect.Features {
     /// <summary>只观察已收到的动作；不改变预测动作、操作序号或原版窗口。</summary>
-    internal sealed class EmmaCardSelectService : IDisposable {
+    internal sealed partial class EmmaCardSelectService : IDisposable {
         private const string Tag = "EmmaCardSelect";
         private const int HeroId = 308;
         private const int ActiveSkillId = 30802;
@@ -123,6 +123,7 @@ namespace EmmaCardSelect.Features {
         }
 
         internal void Reset() {
+            ClearCandidateMarkOverlays();
             lock (_gate) {
                 _generation++;
                 _queue.Clear();
@@ -158,6 +159,7 @@ namespace EmmaCardSelect.Features {
             try {
                 if (!TryGetBattle(out var game, out var room)) {
                     if (_room != null) Reset();
+                    ClearCandidateMarkOverlays();
                     return;
                 }
                 if (!ReferenceEquals(_room, room) || _roomStart != room.StartTime) {
@@ -181,9 +183,11 @@ namespace EmmaCardSelect.Features {
                 UpdateWindow(game, room, now);
                 ExpirePendingSelections(now);
                 ShowGiftNotices(game, now);
+                SyncCandidateMarkOverlays(game);
             } catch (Exception ex) {
                 SdkLog.Warn(Tag, "更新失败：" + ex.GetType().Name + "：" + ex.Message);
                 CloseRemote("更新异常");
+                ClearCandidateMarkOverlays();
                 _nextHookCheck = DateTime.UtcNow.AddSeconds(1);
             }
         }
