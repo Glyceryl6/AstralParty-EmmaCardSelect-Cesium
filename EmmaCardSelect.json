@@ -1,7 +1,7 @@
 {
   "id": "EmmaCardSelect",
   "name": "樱羽艾玛选牌显示",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Glyceryl6",
   "description": "显示樱羽艾玛的选牌对象和候选牌，支持回放查看，并提供发牌提示与候选牌快捷短语。",
   "permissions": 11,

@@ -2,7 +2,7 @@ using CesiumLoader.SDK.Manifests;
 
 [assembly: ModManifest(
     "樱羽艾玛选牌显示",
-    "1.1.0",
+    "1.2.0",
     "Glyceryl6",
     "显示樱羽艾玛的选牌对象和候选牌，支持回放查看，并提供发牌提示与候选牌快捷短语。",
     Permissions = ModPermission.ReadGameState | ModPermission.UI | ModPermission.GameActions,
