@@ -716,17 +716,18 @@ namespace EmmaCardSelect.Features {
                 var sender = game.battle.GetPlayerDataById(notice.Actor);
                 var target = game.battle.GetPlayerDataById(notice.TargetId);
                 string? targetName = EmmaSelectionText.CharacterName(target);
-                string? cardName = notice.CardId.GetCardConfigure()?.NameID.GetLocal(UIStringType.Card);
-                if (sender == null || !IsRemoteEmma(game, notice.Actor) || string.IsNullOrWhiteSpace(targetName) ||
+                var card = notice.CardId.GetCardConfigure();
+                string? cardName = card?.NameID.GetLocal(UIStringType.Card);
+                if (sender == null || target == null || card == null || !IsRemoteEmma(game, notice.Actor) || string.IsNullOrWhiteSpace(targetName) ||
                     string.IsNullOrWhiteSpace(cardName)) {
                     SdkLog.Info(Tag, "发牌提示缺少角色或卡牌名称，不显示：sn=" + notice.Sn);
                     continue;
                 }
                 try {
-                    // 原版 PerformTriggerLogic 使用同一信号显示 REFEREE 广播。
+                    // 普通 SHORTINFO 使用白色背景；仅派发本地信号。
                     // 不调用 RequestPlayerChatC2S/RequestSendMessageC2S，不消耗聊天冷却，也不向服务器发包。
                     game.communicate.Signal.battleMessage.Dispatch(new EmmaGiftMessage(sender,
-                        EmmaSelectionText.Gift(targetName!, cardName!)));
+                        EmmaSelectionText.Gift(sender, target, cardName!, card.CardType)));
                     SdkLog.Info(Tag, "已显示本地发牌提示：sn=" + notice.Sn + "，target=" + notice.TargetId +
                         "，cardId=" + notice.CardId);
                 } catch (Exception ex) {
@@ -778,8 +779,9 @@ namespace EmmaCardSelect.Features {
                     return;
                 }
                 SdkLog.Info(Tag, "准备创建只读窗口：sn=" + _sn + "，候选数量=" + _cards.Length);
-                var targetName = _targetId == 0 ? null : EmmaSelectionText.CharacterName(game.battle.GetPlayerDataById(_targetId));
-                if (!_view.Show(_cards, targetName)) {
+                var actor = game.battle.GetPlayerDataById(_actor);
+                var target = _targetId == 0 ? null : game.battle.GetPlayerDataById(_targetId);
+                if (!_view.Show(_cards, EmmaSelectionText.Title(actor, target))) {
                     if (!_readyWaitLogged) {
                         _readyWaitLogged = true;
                         SdkLog.Warn(Tag, "只读窗口创建失败，将继续重试：sn=" + _sn);
