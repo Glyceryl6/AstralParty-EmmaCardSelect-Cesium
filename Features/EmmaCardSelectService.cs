@@ -111,7 +111,7 @@ namespace EmmaCardSelect.Features {
         }
 
         internal EmmaCardSelectService() {
-            SdkLog.Info(Tag, "1.0.6 已初始化；等待进入对局并安装动作观察。" );
+            SdkLog.Info(Tag, "1.1.0 已初始化；等待进入对局并安装动作观察。" );
             GameEvents.SkillUsed += OnSkillUsed;
             try { GameEvents.StartAutoHook(); }
             catch (Exception ex) { SdkLog.Warn(Tag, "SDK 事件维护启动失败：" + ex.Message); }
