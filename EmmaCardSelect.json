@@ -4,7 +4,7 @@
   "version": "1.0.5",
   "author": "Glyceryl6",
   "description": "查看其他玩家使用樱羽艾玛主动技能时的选牌对象和候选牌，并在右侧显示发牌提示。",
-  "permissions": 9,
+  "permissions": 11,
   "sdkVersion": "4.2.2",
   "dependencies": []
 }

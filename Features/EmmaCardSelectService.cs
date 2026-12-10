@@ -18,6 +18,7 @@ namespace EmmaCardSelect.Features {
         private const int HeroId = 308;
         private const int ActiveSkillId = 30802;
         private const int SelectCardActionId = 5403;
+        private const int PrepareGiftMarkId = 40020;
         private const int QueueLimit = 256;
         private const int MaxDiagnosticBytes = 16384;
         private static readonly TimeSpan WindowLifetime = TimeSpan.FromSeconds(30);
@@ -39,6 +40,7 @@ namespace EmmaCardSelect.Features {
         private int _generation;
         private int _dropped;
         private bool _rawFallback;
+        private bool _announcePrepareGift;
         private bool _predictConflictLogged;
         private bool _resultConflictLogged;
         private bool _startConflictLogged;
@@ -112,6 +114,8 @@ namespace EmmaCardSelect.Features {
             try { GameEvents.StartAutoHook(); }
             catch (Exception ex) { SdkLog.Warn(Tag, "SDK 事件维护启动失败：" + ex.Message); }
         }
+
+        internal void Configure(bool announcePrepareGift) => _announcePrepareGift = announcePrepareGift;
 
         internal void Reset() {
             lock (_gate) {
@@ -442,17 +446,9 @@ namespace EmmaCardSelect.Features {
                 return;
             }
             if (game.account?.IsSelf(item.PlayerId) == true) {
-                if (item.RawData != null) {
-                    try {
-                        var ownPayload = ByteBuf.ReadObject<SelectCardC2S>(item.RawData);
-                        if (ownPayload != null) LogCandidateNames(ownPayload, item.Sn, "本人测试");
-                    } catch (Exception ex) {
-                        SdkLog.Warn(Tag, "本人 5403 诊断解析失败：" + ex.GetType().Name + "：" + ex.Message);
-                    }
-                }
+                HandleOwnSelection(game, room, item.PlayerId, item.Sn, item.RawData);
                 CloseRemote("本人开始选牌");
                 SdkLog.Info(Tag, "5403 属于本人，继续使用原版选牌窗口。sn=" + item.Sn);
-                _seenSelections.Add(item.Sn);
                 return;
             }
             if (!IsRemoteEmma(game, item.PlayerId)) {
@@ -531,6 +527,55 @@ namespace EmmaCardSelect.Features {
             }
         }
 
+        // 本人选牌的 5403 已携带服务器确认的收牌对象，不必在选择目标之前猜测。
+        // 两种观察入口共用 Sn 去重；只发游戏原有的 40020 短语，不发送候选牌信息。
+        private void HandleOwnSelection(GameLogicManager game, RoomInfo room, long playerId, long sn, byte[]? data) {
+            if (sn <= 0 || _seenSelections.Contains(sn) || game.account?.IsSelf(playerId) != true) return;
+            if (room._finishSn.Contains(sn)) { _seenSelections.Add(sn); return; }
+            var self = game.battle?.GetPlayerDataById(playerId);
+            if (self?.player?.Hero?.HeroId != HeroId || self.characterType != CharacterType.Hero) {
+                _seenSelections.Add(sn);
+                return;
+            }
+            if (data == null || data.Length == 0) return; // 后续可能带来完整载荷
+            try {
+                var payload = ByteBuf.ReadObject<SelectCardC2S>(data);
+                if (payload == null) return;
+                LogCandidateNames(payload, sn, "本人测试");
+                if (payload.SkillId != 0 && payload.SkillId != ActiveSkillId) {
+                    _seenSelections.Add(sn);
+                    return;
+                }
+                if (payload.TargetPlayerId == 0 || payload.CardIds.Count == 0) return;
+                // 消费动作后才调用聊天；冷却阻止或发生异常时也不自动重发。
+                _seenSelections.Add(sn);
+                if (!_announcePrepareGift || !game.battle.clientFinishReady || game.communicate == null ||
+                    game.replay?.Session?.IsReplay == true || game.watch?.PlayerIsWatcher() == true ||
+                    !NetManager.hasInstance || NetManager.inst.RPC?.PlayerChatC2S == null) return;
+                if (!IsTeammateRecipient(game, payload.TargetPlayerId)) return;
+                if (!StaticConfigure.Chat.MarkDict.ContainsKey(PrepareGiftMarkId)) {
+                    SdkLog.Warn(Tag, "原版准备发牌短语 40020 不可用，已跳过。");
+                    return;
+                }
+                var receivers = new List<long>();
+                foreach (var teammate in game.battle.PlayerDatas) {
+                    if (teammate?.player == null || teammate.characterType != CharacterType.Hero ||
+                        teammate.player.Id == playerId || teammate.player.TeamId != self.player.TeamId ||
+                        teammate.player.OffLine || teammate.player.IsBot) continue;
+                    if (!receivers.Contains(teammate.player.Id)) receivers.Add(teammate.player.Id);
+                }
+                if (receivers.Count == 0) return;
+                var message = new BattlePlayerMarkMessage(self, payload.TargetPlayerId, PrepareGiftMarkId);
+                if (string.IsNullOrEmpty(message.shortInfo) || string.IsNullOrEmpty(message.SendMsg)) return;
+                // 原版定向聊天入口：仅指定同队真人玩家；保留默认 CD_CHECK，不绕过聊天限制。
+                game.communicate.RequestPlayerChatC2S(message, receivers);
+                SdkLog.Info(Tag, "准备发牌短语 40020 已交给原版队伍聊天接口：sn=" + sn +
+                    "，target=" + payload.TargetPlayerId + "，接收人数=" + receivers.Count + "（是否发送由原版冷却决定）。");
+            } catch (Exception ex) {
+                SdkLog.Warn(Tag, "本人选牌或准备发牌提示处理失败：" + ex.GetType().Name + "：" + ex.Message);
+            }
+        }
+
         private static void LogCandidateNames(SelectCardC2S payload, long sn, string source) {
             // 保持原版候选顺序和重复项。禁止猜测未知牌号，名字加载失败时保留已知 ID。
             SdkLog.Info(Tag, "5403 " + source + "候选列表：sn=" + sn + "，skill=" + payload.SkillId +
@@ -571,8 +616,10 @@ namespace EmmaCardSelect.Features {
                 if (!IsRemoteEmma(game, action.PlayerId)) {
                     // 本人的原版操作优先；本 Mod 不接管或修改本人窗口。
                     if (game.account?.IsSelf(action.PlayerId) == true) {
+                        HandleOwnSelection(game, room, action.PlayerId, action.Sn, action.Data);
                         CloseRemote("本人开始选牌");
                         SdkLog.Info(Tag, "5403 属于本人，保留原版窗口。" );
+                        continue;
                     } else if (game.battle?.GetPlayerDataById(action.PlayerId)?.player?.Hero == null) {
                         SdkLog.Info(Tag, "5403 的玩家信息未就绪；等待后续广播。" );
                         continue;
