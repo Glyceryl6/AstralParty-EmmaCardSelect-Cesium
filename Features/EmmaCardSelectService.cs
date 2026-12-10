@@ -23,6 +23,7 @@ namespace EmmaCardSelect.Features {
         private const int MaxDiagnosticBytes = 16384;
         private static readonly TimeSpan WindowLifetime = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(8);
+        private static readonly TimeSpan ReplayDisplayHold = TimeSpan.FromSeconds(1.25);
         private static readonly TimeSpan ReceiptLifetime = TimeSpan.FromSeconds(60);
 
         private readonly object _gate = new object();
@@ -186,9 +187,11 @@ namespace EmmaCardSelect.Features {
         private static bool TryGetBattle(out GameLogicManager game, out RoomInfo room) {
             game = null!;
             room = null!;
-            if (!GameLogicManager.hasInstance || !GameSceneManager.hasInstance ||
-                GameSceneManager.inst.currentType.Value != SceneType.Battle) return false;
+            if (!GameLogicManager.hasInstance || !GameSceneManager.hasInstance) return false;
             game = GameLogicManager.inst;
+            bool replay = IsReplay(game);
+            // 回放可能由不同场景入口托管；只要 ReplaySession 正在播放且战斗数据已重建，就允许观察录像动作。
+            if (GameSceneManager.inst.currentType.Value != SceneType.Battle && !replay) return false;
             var current = game.room?.curRoomInfo;
             if (current == null || current.State != party.model.Room.Types.State.Running ||
                 game.battle == null || game.battle.PlayerDatas == null ||
@@ -196,6 +199,9 @@ namespace EmmaCardSelect.Features {
             room = current;
             return true;
         }
+
+        private static bool IsReplay(GameLogicManager game) =>
+            game?.replay?.Session?.IsReplay == true;
 
         // RPC 回调可能在网络线程执行；只复制有限的观察信息，不读 Unity 对象。
         // 仅在主线程 Tick 中处理。generation 防止切场景后旧回调重新打开窗口。
@@ -218,8 +224,8 @@ namespace EmmaCardSelect.Features {
                     Id = action.Id, Sn = action.Sn, PlayerId = action.PlayerId,
                     NotBro = action.NotBro, DataLength = length
                 };
-                // NotBro 的动作只记录元数据，不复制候选信息；不恢复掩码或请求缺失数据。
-                if (action.Id == SelectCardActionId && !action.NotBro && length > 0)
+                // 保留 5403 原始载荷供本地回放使用；实时对局是否允许显示由主线程根据 NotBro 过滤。
+                if (action.Id == SelectCardActionId && length > 0 && length <= MaxDiagnosticBytes)
                     snapshot.Data = action.Data.ToByteArray();
                 actions.Add(snapshot);
             }
@@ -253,11 +259,6 @@ namespace EmmaCardSelect.Features {
             _rawFallback = enabled;
         }
 
-        // 只在原版回调仍直接占用槽位时安装。若 SDK/其他 Mod 已接管，则不抢占，
-        // 避免双方周期性重新包装同一个单槽委托。SDK RawAction 作为备用观察入口。
-        private static bool IsNative(Delegate callback, object owner, string method) =>
-            ReferenceEquals(callback.Target, owner) && callback.Method.Name == method;
-
         private void EnsureObservers(GameLogicManager game) {
             if (!NetManager.hasInstance) return;
             var rpc = NetManager.inst.RPC;
@@ -272,16 +273,10 @@ namespace EmmaCardSelect.Features {
             if (!ReferenceEquals(_predictRpc, rpc)) DetachPredict();
             var current = rpc.OnPredictActionS2CServerCallBackAsync;
             if (current == null) return;
-            if (current == _predictWrapper) { SetRawFallback(false); return; }
-            if (!IsNative(current, owner, "OnPredictActionS2CServerCallBack")) {
-                if (!_predictConflictLogged) {
-                    _predictConflictLogged = true;
-                    SdkLog.Warn(Tag, "1002 回调已由 SDK 或其他 Mod 包装；不覆盖它。若未安装本观察器，改用 SDK RawAction 观察选牌。" );
-                }
-                // 已安装的包装可能仍在另一 Mod 的调用链中；不再重复安装。
-                SetRawFallback(true);
-                return;
-            }
+            if (current == _predictWrapper) { SetRawFallback(true); return; }
+
+            // 在当前回调链外层追加观察，始终调用原委托，不覆盖 SDK 或其他 Mod 的原处理。
+            // 回放通过 RPCMsgManager 重放 1002 时可在这里取得完整的 Action.NotBro。
             int generation = Generation();
             var original = current;
             PredictActionS2CRPC.OnPredictActionS2CServerDelegate wrapper = (model, err, dispatch) => {
@@ -294,8 +289,9 @@ namespace EmmaCardSelect.Features {
             _predictOriginal = original;
             _predictWrapper = wrapper;
             rpc.OnPredictActionS2CServerCallBackAsync = wrapper;
-            SetRawFallback(false);
-            SdkLog.Info(Tag, "1002 动作观察已安装（保留原版回调）。" );
+            // 实时私有动作仍由 RawAction 补充；主线程会依据 NotBro 决定是否显示。
+            SetRawFallback(true);
+            SdkLog.Info(Tag, "1002 动作观察已追加到现有回调链；保留原版处理并启用 RawAction 补充观察。" );
         }
 
         private void EnsureResult(SelectCardS2CRPC rpc, CardLogic owner) {
@@ -303,13 +299,6 @@ namespace EmmaCardSelect.Features {
             if (!ReferenceEquals(_resultRpc, rpc)) DetachResult();
             var current = rpc.OnSelectCardS2CServerCallBackAsync;
             if (current == null || current == _resultWrapper) return;
-            if (!IsNative(current, owner, "OnSelectCardS2CServerCallBack")) {
-                if (!_resultConflictLogged) {
-                    _resultConflictLogged = true;
-                    SdkLog.Warn(Tag, "5404 回调已被包装；保留其他 Mod，无法确认发牌结果，使用后续动作和超时关闭。" );
-                }
-                return;
-            }
             int generation = Generation();
             var original = current;
             SelectCardS2CRPC.OnSelectCardS2CServerDelegate wrapper = (model, err, dispatch) => {
@@ -323,7 +312,7 @@ namespace EmmaCardSelect.Features {
             _resultOriginal = original;
             _resultWrapper = wrapper;
             rpc.OnSelectCardS2CServerCallBackAsync = wrapper;
-            SdkLog.Info(Tag, "5404 选牌完成观察已安装。" );
+            SdkLog.Info(Tag, "5404 选牌完成观察已追加到现有回调链。" );
         }
 
         private void EnsureStart(ActionStartNotifyS2CRPC rpc, BattleLogic owner) {
@@ -331,13 +320,6 @@ namespace EmmaCardSelect.Features {
             if (!ReferenceEquals(_startRpc, rpc)) DetachStart();
             var current = rpc.OnActionStartNotifyS2CServerCallBackAsync;
             if (current == null || current == _startWrapper) return;
-            if (!IsNative(current, owner, "OnActionStartNotifyS2CServerCallBack")) {
-                if (!_startConflictLogged) {
-                    _startConflictLogged = true;
-                    SdkLog.Warn(Tag, "1026 回调已被包装；保留其他 Mod，使用后续动作和超时关闭。" );
-                }
-                return;
-            }
             int generation = Generation();
             var original = current;
             ActionStartNotifyS2CRPC.OnActionStartNotifyS2CServerDelegate wrapper = (model, err, dispatch) => {
@@ -351,7 +333,7 @@ namespace EmmaCardSelect.Features {
             _startOriginal = original;
             _startWrapper = wrapper;
             rpc.OnActionStartNotifyS2CServerCallBackAsync = wrapper;
-            SdkLog.Info(Tag, "1026 玩家行动开始观察已安装。" );
+            SdkLog.Info(Tag, "1026 玩家行动开始观察已追加到现有回调链。" );
         }
 
         private void Unhook() { DetachPredict(); DetachResult(); DetachStart(); }
@@ -420,6 +402,14 @@ namespace EmmaCardSelect.Features {
                             _skillPending[item.PlayerId] = DateTime.UtcNow.AddSeconds(2);
                         break;
                     case Kind.Result:
+                        if (IsReplay(game)) {
+                            _pendingSelections.Remove(item.PlayerId);
+                            if (item.PlayerId == _actor) {
+                                _expires = DateTime.UtcNow + ReplayDisplayHold;
+                                SdkLog.Info(Tag, "回放中的选牌已完成，保留窗口短暂显示后自动关闭。" );
+                            }
+                            break;
+                        }
                         if (IsRemoteEmma(game, item.PlayerId)) {
                             if (item.PlayerId == _actor) CloseRemote("选牌完成");
                             HandleGiftResult(game, item);
@@ -427,7 +417,10 @@ namespace EmmaCardSelect.Features {
                         break;
                     case Kind.Start:
                         _pendingSelections.Remove(item.PlayerId);
-                        if (item.PlayerId == _actor) CloseRemote("该玩家开始行动（1026）");
+                        if (item.PlayerId == _actor) {
+                            if (IsReplay(game)) _expires = DateTime.UtcNow + ReplayDisplayHold;
+                            else CloseRemote("该玩家开始行动（1026）");
+                        }
                         break;
                 }
             }
@@ -445,7 +438,7 @@ namespace EmmaCardSelect.Features {
                 SdkLog.Info(Tag, "5403 已处理过，忽略重复 RawAction：sn=" + item.Sn);
                 return;
             }
-            if (game.account?.IsSelf(item.PlayerId) == true) {
+            if (!IsReplay(game) && game.account?.IsSelf(item.PlayerId) == true) {
                 HandleOwnSelection(game, room, item.PlayerId, item.Sn, item.RawData);
                 CloseRemote("本人开始选牌");
                 SdkLog.Info(Tag, "5403 属于本人，继续使用原版选牌窗口。sn=" + item.Sn);
@@ -460,7 +453,7 @@ namespace EmmaCardSelect.Features {
                 return;
             }
             InvalidateConflictingSelection(item.PlayerId, item.Sn);
-            if (room._finishSn.Contains(item.Sn)) {
+            if (room._finishSn.Contains(item.Sn) && !IsReplay(game)) {
                 SdkLog.Info(Tag, "5403 已完成，不再显示：sn=" + item.Sn);
                 _seenSelections.Add(item.Sn);
                 return;
@@ -594,55 +587,57 @@ namespace EmmaCardSelect.Features {
         }
 
         private void HandleBatch(GameLogicManager game, RoomInfo room, List<ActionSnapshot> actions) {
-            // 仅用后来收到的、此前未观察过的动作作兜底；同批预测动作不关闭刚打开的窗口。
+            bool replay = IsReplay(game);
             long previousActor = _actor;
             bool closePrevious = false;
             foreach (var action in actions) {
-                if (action.NotBro || action.Sn <= 0 || !_seenActions.Add(action.Sn)) continue;
+                if ((action.NotBro && !replay) || action.Sn <= 0 || !_seenActions.Add(action.Sn)) continue;
                 _seenActionOrder.Enqueue(action.Sn);
                 if (_seenActionOrder.Count > 512) _seenActions.Remove(_seenActionOrder.Dequeue());
                 if (previousActor != 0 && action.PlayerId == previousActor && action.Id != SelectCardActionId)
                     closePrevious = true;
             }
-            if (closePrevious) CloseRemote("该玩家收到下一条动作");
+            if (closePrevious) {
+                if (replay) _expires = DateTime.UtcNow + ReplayDisplayHold;
+                else CloseRemote("该玩家收到下一条动作");
+            }
+
             foreach (var action in actions) {
-                if (action.Id != SelectCardActionId) continue;
-                if (_seenSelections.Contains(action.Sn)) continue;
+                if (action.Id != SelectCardActionId || _seenSelections.Contains(action.Sn)) continue;
                 SdkLog.Info(Tag, "收到 5403：sn=" + action.Sn + "，player=" + action.PlayerId +
-                    "，NotBro=" + action.NotBro + "，bytes=" + action.DataLength);
+                    "，NotBro=" + action.NotBro + "，bytes=" + action.DataLength + (replay ? "（回放）" : ""));
                 _recentSelection[action.PlayerId] = DateTime.UtcNow;
                 _skillPending.Remove(action.PlayerId);
-                if (action.Sn <= 0) { SdkLog.Warn(Tag, "5403 的操作序号无效。" ); continue; }
+                if (action.Sn <= 0) continue;
+
                 if (!IsRemoteEmma(game, action.PlayerId)) {
-                    // 本人的原版操作优先；本 Mod 不接管或修改本人窗口。
-                    if (game.account?.IsSelf(action.PlayerId) == true) {
+                    if (!replay && game.account?.IsSelf(action.PlayerId) == true) {
                         HandleOwnSelection(game, room, action.PlayerId, action.Sn, action.Data);
                         CloseRemote("本人开始选牌");
-                        SdkLog.Info(Tag, "5403 属于本人，保留原版窗口。" );
                         continue;
-                    } else if (game.battle?.GetPlayerDataById(action.PlayerId)?.player?.Hero == null) {
-                        SdkLog.Info(Tag, "5403 的玩家信息未就绪；等待后续广播。" );
+                    }
+                    if (game.battle?.GetPlayerDataById(action.PlayerId)?.player?.Hero == null) {
+                        SdkLog.Info(Tag, "5403 的玩家信息未就绪；等待后续动作。" );
                         continue;
-                    } else {
-                        SdkLog.Info(Tag, "5403 的角色不是 308，不显示。" );
                     }
                     _seenSelections.Add(action.Sn);
                     continue;
                 }
+
                 InvalidateConflictingSelection(action.PlayerId, action.Sn);
-                if (action.NotBro) {
-                    SdkLog.Info(Tag, "5403 标记为 NotBro；不显示该动作的候选数据。" );
-                    _seenSelections.Add(action.Sn);
+                if (action.NotBro && !replay) {
+                    // 不消费 Sn，让同一动作由不提供 NotBro 字段的 RawAction 补充路径处理。
+                    SdkLog.Info(Tag, "5403 标记为 NotBro；等待 RawAction 的远端候选数据。" );
                     continue;
                 }
-                if (room._finishSn.Contains(action.Sn)) {
+                if (room._finishSn.Contains(action.Sn) && !replay) {
                     SdkLog.Info(Tag, "5403 已完成，不重新打开。" );
                     _seenSelections.Add(action.Sn);
                     continue;
                 }
                 if (action.Data == null || action.Data.Length == 0) {
                     SdkLog.Info(Tag, "5403 未附带候选数据；保留原版。" );
-                    continue; // 同一 Sn 后续可能收到完整的广播。
+                    continue;
                 }
                 try {
                     var payload = ByteBuf.ReadObject<SelectCardC2S>(action.Data);
@@ -655,7 +650,7 @@ namespace EmmaCardSelect.Features {
                         _seenSelections.Add(action.Sn);
                         continue;
                     }
-                    LogCandidateNames(payload, action.Sn, "已确认广播");
+                    LogCandidateNames(payload, action.Sn, replay ? "回放中的" : "已确认广播");
                     var ids = new int[payload.CardIds.Count];
                     bool complete = true;
                     for (int i = 0; i < ids.Length; i++) {
@@ -676,7 +671,7 @@ namespace EmmaCardSelect.Features {
                     _readyUntil = DateTime.UtcNow + ReadyTimeout;
                     _expires = DateTime.UtcNow + WindowLifetime;
                     _presented = false;
-                    SdkLog.Info(Tag, "5403 候选数据有效，共 " + ids.Length + " 张，等待只读界面。" );
+                    SdkLog.Info(Tag, (replay ? "回放" : "远端") + " 5403 候选数据有效，共 " + ids.Length + " 张，准备显示只读界面。" );
                 } catch (Exception ex) {
                     SdkLog.Warn(Tag, "5403 解析失败：" + ex.GetType().Name + "：" + ex.Message);
                 }
@@ -748,6 +743,7 @@ namespace EmmaCardSelect.Features {
         }
 
         private void ShowGiftNotices(GameLogicManager game, DateTime now) {
+            if (IsReplay(game)) { _giftNotices.Clear(); return; }
             while (_giftNotices.Count > 0) {
                 var notice = _giftNotices.Peek();
                 if (now >= notice.Expires) {
@@ -784,7 +780,8 @@ namespace EmmaCardSelect.Features {
         }
 
         private static bool IsRemoteEmma(GameLogicManager game, long playerId) {
-            if (playerId == 0 || game.account == null || game.account.IsSelf(playerId)) return false;
+            if (playerId == 0) return false;
+            if (!IsReplay(game) && (game.account == null || game.account.IsSelf(playerId))) return false;
             var player = game.battle?.GetPlayerDataById(playerId)?.player;
             return player?.Hero?.HeroId == HeroId;
         }
