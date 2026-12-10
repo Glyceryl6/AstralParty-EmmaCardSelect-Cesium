@@ -12,10 +12,10 @@ namespace EmmaCardSelect {
         private ModConfig? _config;
 
         public override string Name => "EmmaCardSelect";
-        public override string Version => "1.0.5";
+        public override string Version => "1.0.6";
         public override string Author => "Glyceryl6";
         public override string Description =>
-            "查看其他玩家使用樱羽艾玛主动技能时的选牌对象和候选牌，并在右侧显示发牌提示。";
+            "显示樱羽艾玛的选牌对象和候选牌，提供发牌提示，还可自动向队友发送准备发牌的快捷短语。";
 
         public override void OnInitialize() {
             _service = new EmmaCardSelectService();
