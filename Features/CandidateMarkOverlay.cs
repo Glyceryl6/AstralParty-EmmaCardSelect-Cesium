@@ -86,7 +86,15 @@ namespace EmmaCardSelect.Features {
         private int CandidateCount {
             get {
                 int id = CardId;
-                if (id <= 0 || _card.parent is not GList list) return 1;
+                if (id <= 0) return 1;
+                GList? list = null;
+                for (GObject? parent = _card.parent; parent != null; parent = parent.parent) {
+                    if (parent is GList candidate) {
+                        list = candidate;
+                        break;
+                    }
+                }
+                if (list == null) return 1;
                 int count = 0;
                 for (int i = 0; i < list.numChildren; i++) {
                     if (list.GetChildAt(i) is UILoseCard_Button_Large card && !card.isDisposed &&
@@ -111,9 +119,7 @@ namespace EmmaCardSelect.Features {
                     break;
                 }
             }
-            return window?.type?.selectedIndex == 4 &&
-                   window.list_Card != null &&
-                   ReferenceEquals(_card.parent, window.list_Card);
+            return window?.type?.selectedIndex == 4 && window.list_Card != null;
         }
 
         private void ShowHover() {
