@@ -43,6 +43,7 @@ namespace EmmaCardSelect.Features {
         private bool _rawFallback;
         private bool _announcePrepareGift;
         private bool _announceCandidates;
+        private bool _markRemoteCandidates;
         private bool _predictConflictLogged;
         private bool _resultConflictLogged;
         private bool _startConflictLogged;
@@ -117,9 +118,11 @@ namespace EmmaCardSelect.Features {
             catch (Exception ex) { SdkLog.Warn(Tag, "SDK 事件维护启动失败：" + ex.Message); }
         }
 
-        internal void Configure(bool announcePrepareGift, bool announceCandidates) {
+        internal void Configure(bool announcePrepareGift, bool announceCandidates, bool markRemoteCandidates) {
             _announcePrepareGift = announcePrepareGift;
             _announceCandidates = announceCandidates;
+            _markRemoteCandidates = markRemoteCandidates;
+            if (!markRemoteCandidates) _view.SetMarkMode(false);
         }
 
         internal void Reset() {
@@ -160,6 +163,7 @@ namespace EmmaCardSelect.Features {
                 if (!TryGetBattle(out var game, out var room)) {
                     if (_room != null) Reset();
                     ClearCandidateMarkOverlays();
+                    _view.SetMarkMode(false);
                     return;
                 }
                 if (!ReferenceEquals(_room, room) || _roomStart != room.StartTime) {
@@ -184,10 +188,13 @@ namespace EmmaCardSelect.Features {
                 ExpirePendingSelections(now);
                 ShowGiftNotices(game, now);
                 SyncCandidateMarkOverlays(game);
+                _view.SetMarkMode(_markRemoteCandidates && !IsReplay(game) &&
+                    game.watch?.PlayerIsWatcher() != true && IsMarkModeActive());
             } catch (Exception ex) {
                 SdkLog.Warn(Tag, "更新失败：" + ex.GetType().Name + "：" + ex.Message);
                 CloseRemote("更新异常");
                 ClearCandidateMarkOverlays();
+                _view.SetMarkMode(false);
                 _nextHookCheck = DateTime.UtcNow.AddSeconds(1);
             }
         }
@@ -849,6 +856,11 @@ namespace EmmaCardSelect.Features {
             if (!IsReplay(game) && (game.account == null || game.account.IsSelf(playerId))) return false;
             var player = game.battle?.GetPlayerDataById(playerId)?.player;
             return player?.Hero?.HeroId == HeroId;
+        }
+
+        private static bool IsMarkModeActive() {
+            try { return BattleSceneController.inst?.MarkManager?.IsActive == true; }
+            catch (Exception) { return false; }
         }
 
         private void CheckSkillDiagnostics(DateTime now) {

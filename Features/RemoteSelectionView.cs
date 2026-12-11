@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Text;
 using CesiumLoader.SDK.Logging;
 using Cysharp.Threading.Tasks;
@@ -17,6 +18,21 @@ namespace EmmaCardSelect.Features {
         private string? _titleText;
         private bool _loading;
         private bool _disposed;
+        private bool _markMode;
+        private readonly Dictionary<UILoseCard_Button_Large, RemoteCandidateMarkOverlay> _markOverlays =
+            new Dictionary<UILoseCard_Button_Large, RemoteCandidateMarkOverlay>();
+
+        internal bool IsMarkActive => _markMode && _root is UILoseCardWindow;
+
+        internal int CountCard(int cardId) {
+            if (_cards == null || cardId <= 0) return 1;
+            int count = 0;
+            foreach (int id in _cards) if (id == cardId) count++;
+            return Math.Max(1, count);
+        }
+
+        internal bool ContainsCard(UILoseCard_Button_Large card) =>
+            card != null && !card.isDisposed && _markOverlays.ContainsKey(card);
 
         internal bool Show(int[] cards, string titleText) {
             Close();
@@ -189,12 +205,89 @@ namespace EmmaCardSelect.Features {
         }
 
         private void Replace(GComponent view) {
+            ClearMarkOverlays();
             var old = _root;
             _root = view;
             if (old != null) DisposeView(old);
         }
 
+        internal void SetMarkMode(bool active) {
+            if (!active) {
+                _markMode = false;
+                SetViewTouchable(false);
+                SetOverlayTouchable(false);
+                return;
+            }
+            if (_cards == null || _root is not UILoseCardWindow view || view.list_Card == null) {
+                _markMode = false;
+                return;
+            }
+            _markMode = true;
+            SetViewTouchable(true);
+            EnsureMarkOverlays(view);
+            SetOverlayTouchable(true);
+        }
+
+        private void EnsureMarkOverlays(UILoseCardWindow view) {
+            var current = new HashSet<UILoseCard_Button_Large>();
+            for (int i = 0; i < view.list_Card.numChildren; i++) {
+                if (view.list_Card.GetChildAt(i) is not UILoseCard_Button_Large card || card.isDisposed) continue;
+                current.Add(card);
+                if (!_markOverlays.TryGetValue(card, out var overlay) || overlay.isDisposed) {
+                    overlay = new RemoteCandidateMarkOverlay(card, this);
+                    _markOverlays[card] = overlay;
+                    card.AddChild(overlay);
+                }
+                if (overlay.parent != card) card.AddChild(overlay);
+                overlay.SetSize(card.width, card.height);
+                overlay.SetXY(0f, 0f);
+            }
+            var stale = new List<UILoseCard_Button_Large>();
+            foreach (var pair in _markOverlays) {
+                if (!current.Contains(pair.Key) || pair.Key.isDisposed || pair.Value.isDisposed)
+                    stale.Add(pair.Key);
+            }
+            foreach (var card in stale) {
+                if (!_markOverlays.TryGetValue(card, out var overlay)) continue;
+                _markOverlays.Remove(card);
+                try { if (!overlay.isDisposed) overlay.Dispose(); }
+                catch (Exception) { }
+            }
+        }
+
+        private void SetViewTouchable(bool active) {
+            if (_root is not UILoseCardWindow view) return;
+            try {
+                view.touchable = active;
+                if (view.list_Card == null) return;
+                view.list_Card.touchable = active;
+                for (int i = 0; i < view.list_Card.numChildren; i++) {
+                    if (view.list_Card.GetChildAt(i) is not UILoseCard_Button_Large card) continue;
+                    card.touchable = active;
+                    if (card.com_Card != null) card.com_Card.touchable = active;
+                }
+            } catch (Exception) { }
+        }
+
+        private void SetOverlayTouchable(bool active) {
+            foreach (var overlay in _markOverlays.Values) {
+                if (overlay.isDisposed) continue;
+                overlay.touchable = active;
+                overlay.opaque = active;
+            }
+        }
+
+        private void ClearMarkOverlays() {
+            foreach (var overlay in _markOverlays.Values) {
+                try { if (!overlay.isDisposed) overlay.Dispose(); }
+                catch (Exception) { }
+            }
+            _markOverlays.Clear();
+            _markMode = false;
+        }
+
         internal void Close() {
+            ClearMarkOverlays();
             _cards = null;
             _titleText = null;
             var old = _root;

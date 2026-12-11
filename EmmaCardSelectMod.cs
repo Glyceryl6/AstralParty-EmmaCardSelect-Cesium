@@ -9,6 +9,7 @@ namespace EmmaCardSelect {
     public sealed class EmmaCardSelectMod : ModBase {
         private const string AnnounceKey = "chat.announce_prepare_gift";
         private const string AnnounceCandidatesKey = "chat.announce_candidates";
+        private const string MarkRemoteCandidatesKey = "chat.mark_remote_candidates";
         private EmmaCardSelectService? _service;
         private ModConfig? _config;
 
@@ -16,7 +17,7 @@ namespace EmmaCardSelect {
         public override string Version => "1.2.0";
         public override string Author => "Glyceryl6";
         public override string Description =>
-            "显示樱羽艾玛的选牌对象和候选牌，提供发牌提示，还可自动向队友发送准备发牌或候选牌快捷短语。";
+            "显示樱羽艾玛的选牌对象和候选牌，支持自己/队友候选牌标记、发牌提示与候选牌快捷短语。";
 
         public override void OnInitialize() {
             _service = new EmmaCardSelectService();
@@ -30,6 +31,10 @@ namespace EmmaCardSelect {
                     "自己使用樱羽艾玛主动技能选定队友后，用原版标记短语向队友发送本次候选牌及数量；只统计候选牌，不叠加已有手牌（默认关闭）",
                     "自己使用櫻羽艾瑪主動技能選定隊友後，用原版標記短語向隊友傳送本次候選牌及數量；只統計候選牌，不疊加已有手牌（預設關閉）",
                     "When playing Emma and targeting a teammate, announce the current candidate cards and counts via the original mark phrases; candidate-only counts, never added to your existing hand (off by default)"));
+                _config.SetDefault(MarkRemoteCandidatesKey, false, ConfigDoc.Of(
+                    "测试：允许在队友的只读选牌界面上，用原版标记模式指向候选牌并发送快捷短语；发送者仍是本机玩家，由服务器决定是否接受（默认关闭）",
+                    "測試：允許在隊友的唯讀選牌介面上，用原版標記模式指向候選牌並傳送快捷短語；傳送者仍是本機玩家，由伺服器決定是否接受（預設關閉）",
+                    "Test: allow marking candidate cards on a teammate's read-only selection screen to send mark phrases as the local player; server decides whether to accept (off by default)"));
                 _config.SaveIfDirty();
                 ReloadConfiguration();
             } catch (Exception ex) {
@@ -39,7 +44,8 @@ namespace EmmaCardSelect {
 
         private void ReloadConfiguration() => _service?.Configure(
             _config?.GetBool(AnnounceKey, false) ?? false,
-            _config?.GetBool(AnnounceCandidatesKey, false) ?? false);
+            _config?.GetBool(AnnounceCandidatesKey, false) ?? false,
+            _config?.GetBool(MarkRemoteCandidatesKey, false) ?? false);
 
         public override void OnConfigChanged() => ReloadConfiguration();
 
