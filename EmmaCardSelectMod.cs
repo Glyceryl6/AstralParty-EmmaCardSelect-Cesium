@@ -11,6 +11,7 @@ namespace EmmaCardSelect {
         private const string AnnounceCandidatesKey = "chat.announce_candidates";
         private const string MarkRemoteCandidatesKey = "chat.mark_remote_candidates";
         private const string ConfirmSkillKey = "skill.confirm_before_release";
+        private const string SkillDiagnosticsKey = "debug.skill_rpc_diagnostics";
         private EmmaCardSelectService? _service;
         private ModConfig? _config;
 
@@ -40,6 +41,10 @@ namespace EmmaCardSelect {
                     "自己使用艾玛的可能性技能时，选择收牌角色后弹出确认（默认开启）",
                     "自己使用艾瑪的可能性技能時，選擇收牌角色後彈出確認（預設開啟）",
                     "Confirm before releasing Emma's skill after choosing the recipient (on by default)"));
+                _config.SetDefault(SkillDiagnosticsKey, false, ConfigDoc.Of(
+                    "测试：记录自己使用艾玛时的技能和选牌请求及服务端错误码，不主动发送测试请求（默认关闭）",
+                    "測試：記錄自己使用艾瑪時的技能和選牌請求及伺服器錯誤碼，不主動傳送測試請求（預設關閉）",
+                    "Test: log Emma skill/selection requests and server error codes without sending test requests (off by default)"));
                 _config.SaveIfDirty();
                 ReloadConfiguration();
             } catch (Exception ex) {
@@ -51,7 +56,8 @@ namespace EmmaCardSelect {
             _config?.GetBool(AnnounceKey, false) ?? false,
             _config?.GetBool(AnnounceCandidatesKey, false) ?? false,
             _config?.GetBool(MarkRemoteCandidatesKey, false) ?? false,
-            _config?.GetBool(ConfirmSkillKey, true) ?? true);
+            _config?.GetBool(ConfirmSkillKey, true) ?? true,
+            _config?.GetBool(SkillDiagnosticsKey, false) ?? false);
 
         public override void OnConfigChanged() => ReloadConfiguration();
 

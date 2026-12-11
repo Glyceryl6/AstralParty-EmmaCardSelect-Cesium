@@ -29,7 +29,8 @@
   "chat.announce_prepare_gift": false,
   "chat.announce_candidates": false,
   "chat.mark_remote_candidates": false,
-  "skill.confirm_before_release": true
+  "skill.confirm_before_release": true,
+  "debug.skill_rpc_diagnostics": false
 }
 ```
 
@@ -40,6 +41,8 @@
 `chat.mark_remote_candidates`：测试开关，默认关闭。开启后，队友只读选牌界面中的候选牌也能进入原版标记模式，显示高亮和快捷短语预览；松开标记会以本机玩家身份发送对应快捷短语。候选牌数量只来自该远端界面，不叠加本机手牌。服务端可能拒绝本机标记不在自己手牌中的牌，若无效可关闭此开关。
 
 `skill.confirm_before_release`：默认开启。选定收牌角色后，点击“确认发动”才会正式使用技能；点击“返回选人”可重新选择或通过原版选人界面取消。关闭后恢复原版操作。
+
+`debug.skill_rpc_diagnostics`：默认关闭。排查技能或选牌问题时开启，控制台与日志会记录请求和实际收到的错误码，不会主动发送测试请求。正常游玩无需开启。
 
 各开关互不依赖。回放、观战、给自己发牌或目标不是队友时不会发送自动短语；队友平台的标记测试也只在实时对局中启用。修改后可热重载。自己候选牌窗口的标记交互始终可用，不受这些开关影响。
 

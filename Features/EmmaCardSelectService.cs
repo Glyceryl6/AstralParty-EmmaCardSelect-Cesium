@@ -37,6 +37,7 @@ namespace EmmaCardSelect.Features {
         private readonly Queue<GiftNotice> _giftNotices = new Queue<GiftNotice>();
         private readonly RemoteSelectionView _view = new RemoteSelectionView();
         private readonly EmmaSkillConfirmation _skillConfirmation = new EmmaSkillConfirmation();
+        private readonly EmmaSkillDiagnostics _skillDiagnostics = new EmmaSkillDiagnostics();
         private volatile bool _disposed;
         private int _generation;
         private int _dropped;
@@ -112,11 +113,12 @@ namespace EmmaCardSelect.Features {
             catch (Exception ex) { SdkLog.Warn(Tag, "SDK 事件维护启动失败：" + ex.Message); }
         }
 
-        internal void Configure(bool announcePrepareGift, bool announceCandidates, bool markRemoteCandidates, bool confirmSkill) {
+        internal void Configure(bool announcePrepareGift, bool announceCandidates, bool markRemoteCandidates, bool confirmSkill, bool skillDiagnostics) {
             _announcePrepareGift = announcePrepareGift;
             _announceCandidates = announceCandidates;
             _markRemoteCandidates = markRemoteCandidates;
             _skillConfirmation.Configure(confirmSkill);
+            _skillDiagnostics.Configure(skillDiagnostics);
             if (!markRemoteCandidates) _view.SetMarkMode(false);
         }
 
@@ -127,6 +129,7 @@ namespace EmmaCardSelect.Features {
                 _dropped = 0;
             }
             _skillConfirmation.Reset();
+            _skillDiagnostics.Reset();
             // 先停止观察，再清理界面；即使其他 Mod 仍持有旧包装，也不会向新对局写入记录。
             Unhook();
             SetRawFallback(false);
@@ -173,6 +176,7 @@ namespace EmmaCardSelect.Features {
                     SdkLog.Info(Tag, "已进入对局，开始观察 1002、5404 和 1026。" );
                 }
                 DateTime now = DateTime.UtcNow;
+                _skillDiagnostics.Tick(game, now);
                 _skillConfirmation.Tick(game, room);
                 if (now >= _nextHookCheck) {
                     _nextHookCheck = now.AddMilliseconds(250);
@@ -553,6 +557,7 @@ namespace EmmaCardSelect.Features {
             try {
                 var payload = ByteBuf.ReadObject<SelectCardC2S>(data);
                 if (payload == null) return;
+                _skillDiagnostics.NoteCandidate(sn, payload);
                 LogCandidateNames(payload, sn, "本人测试");
                 if (payload.SkillId != 0 && payload.SkillId != ActiveSkillId) {
                     _seenSelections.Add(sn);
