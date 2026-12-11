@@ -9,7 +9,7 @@ using party.protocol;
 using UI;
 
 namespace EmmaCardSelect.Features {
-    /// <summary>测试开关：原样转发正常请求，观察对应 RPCAsyncResult，不增加 S2C 回调包装。</summary>
+    /// <summary>测试开关：观察实际请求对应的 RPCAsyncResult，不增加 S2C 回调包装。</summary>
     internal sealed class EmmaSkillDiagnostics {
         private const string Tag = "EmmaCardSelect";
         private const int MaxPending = 16;
@@ -119,7 +119,22 @@ namespace EmmaCardSelect.Features {
                 _card = new CardRpc(rpc.SelectCardC2S, this, _generation);
                 rpc.SelectCardC2S = _card;
             } else SdkLog.Warn(Tag, "[技能测试] 5403 已被其他模组接管或不可用，跳过，不覆盖。");
-            SdkLog.Info(Tag, "[技能测试] 请求观察：5055=" + (_skill != null) + "，5403=" + (_card != null) + "；不会主动发送测试请求。");
+            SdkLog.Info(Tag, "[技能测试] 请求观察：5055=" + (_skill != null) + "，5403=" + (_card != null) + "；仅在明确确认测试后才发送无目标请求。");
+        }
+
+        internal bool CanObserveSkillRequest() {
+            return _enabled && _rpc != null && _skill != null && NetManager.hasInstance &&
+                ReferenceEquals(NetManager.inst.RPC, _rpc) && ReferenceEquals(_rpc.UseEffectCardC2S, _skill);
+        }
+
+        internal void NoteExplicitTest(long sn, RPCAsyncResult? result) {
+            if (result == null) {
+                SdkLog.Warn(Tag, "[技能测试] 无目标请求没有返回观察对象，不能确认服务端结果。");
+                return;
+            }
+            // 生成式 RPC 入口一般已观察；不重复加入队列。若同步路径未进入包装，直接观察返回值。
+            foreach (var item in _pending) if (ReferenceEquals(item.Result, result)) return;
+            Track(_generation, result, 5055, sn, "显式无目标测试，skill=30802，目标数=0");
         }
 
         private void Track(int generation, RPCAsyncResult? result, int request, long sn, string details) {

@@ -117,7 +117,7 @@ namespace EmmaCardSelect.Features {
             _announcePrepareGift = announcePrepareGift;
             _announceCandidates = announceCandidates;
             _markRemoteCandidates = markRemoteCandidates;
-            _skillConfirmation.Configure(confirmSkill);
+            _skillConfirmation.Configure(confirmSkill, skillDiagnostics);
             _skillDiagnostics.Configure(skillDiagnostics);
             if (!markRemoteCandidates) _view.SetMarkMode(false);
         }
@@ -177,7 +177,7 @@ namespace EmmaCardSelect.Features {
                 }
                 DateTime now = DateTime.UtcNow;
                 _skillDiagnostics.Tick(game, now);
-                _skillConfirmation.Tick(game, room);
+                _skillConfirmation.Tick(game, room, _skillDiagnostics);
                 if (now >= _nextHookCheck) {
                     _nextHookCheck = now.AddMilliseconds(250);
                     EnsureObservers(game);
