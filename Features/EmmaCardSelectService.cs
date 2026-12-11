@@ -11,7 +11,7 @@ using UI;
 using GameSceneManager = Core.Scene.SceneManager;
 
 namespace EmmaCardSelect.Features {
-    /// <summary>只观察已收到的动作；不改变预测动作、操作序号或原版窗口。</summary>
+    /// <summary>观察已收到的动作，并在本人的艾玛选人时提供可选确认；不改变预测动作或操作序号。</summary>
     internal sealed partial class EmmaCardSelectService : IDisposable {
         private const string Tag = "EmmaCardSelect";
         private const int HeroId = 308;
@@ -36,6 +36,7 @@ namespace EmmaCardSelect.Features {
         private readonly Dictionary<long, PendingSelection> _pendingSelections = new Dictionary<long, PendingSelection>();
         private readonly Queue<GiftNotice> _giftNotices = new Queue<GiftNotice>();
         private readonly RemoteSelectionView _view = new RemoteSelectionView();
+        private readonly EmmaSkillConfirmation _skillConfirmation = new EmmaSkillConfirmation();
         private volatile bool _disposed;
         private int _generation;
         private int _dropped;
@@ -111,10 +112,11 @@ namespace EmmaCardSelect.Features {
             catch (Exception ex) { SdkLog.Warn(Tag, "SDK 事件维护启动失败：" + ex.Message); }
         }
 
-        internal void Configure(bool announcePrepareGift, bool announceCandidates, bool markRemoteCandidates) {
+        internal void Configure(bool announcePrepareGift, bool announceCandidates, bool markRemoteCandidates, bool confirmSkill) {
             _announcePrepareGift = announcePrepareGift;
             _announceCandidates = announceCandidates;
             _markRemoteCandidates = markRemoteCandidates;
+            _skillConfirmation.Configure(confirmSkill);
             if (!markRemoteCandidates) _view.SetMarkMode(false);
         }
 
@@ -124,6 +126,7 @@ namespace EmmaCardSelect.Features {
                 _queue.Clear();
                 _dropped = 0;
             }
+            _skillConfirmation.Reset();
             // 先停止观察，再清理界面；即使其他 Mod 仍持有旧包装，也不会向新对局写入记录。
             Unhook();
             SetRawFallback(false);
@@ -170,6 +173,7 @@ namespace EmmaCardSelect.Features {
                     SdkLog.Info(Tag, "已进入对局，开始观察 1002、5404 和 1026。" );
                 }
                 DateTime now = DateTime.UtcNow;
+                _skillConfirmation.Tick(game, room);
                 if (now >= _nextHookCheck) {
                     _nextHookCheck = now.AddMilliseconds(250);
                     EnsureObservers(game);
@@ -189,6 +193,7 @@ namespace EmmaCardSelect.Features {
                     game.watch?.PlayerIsWatcher() != true && IsMarkModeActive());
             } catch (Exception ex) {
                 SdkLog.Warn(Tag, "更新失败：" + ex.GetType().Name + "：" + ex.Message);
+                _skillConfirmation.Reset();
                 CloseRemote("更新异常");
                 ClearCandidateMarkOverlays();
                 _view.SetMarkMode(false);

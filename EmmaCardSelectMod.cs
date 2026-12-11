@@ -10,6 +10,7 @@ namespace EmmaCardSelect {
         private const string AnnounceKey = "chat.announce_prepare_gift";
         private const string AnnounceCandidatesKey = "chat.announce_candidates";
         private const string MarkRemoteCandidatesKey = "chat.mark_remote_candidates";
+        private const string ConfirmSkillKey = "skill.confirm_before_release";
         private EmmaCardSelectService? _service;
         private ModConfig? _config;
 
@@ -35,6 +36,10 @@ namespace EmmaCardSelect {
                     "测试：允许在队友的只读选牌界面上，用原版标记模式指向候选牌并发送快捷短语；发送者仍是本机玩家，由服务器决定是否接受（默认关闭）",
                     "測試：允許在隊友的唯讀選牌介面上，用原版標記模式指向候選牌並傳送快捷短語；傳送者仍是本機玩家，由伺服器決定是否接受（預設關閉）",
                     "Test: allow marking candidate cards on a teammate's read-only selection screen to send mark phrases as the local player; server decides whether to accept (off by default)"));
+                _config.SetDefault(ConfirmSkillKey, true, ConfigDoc.Of(
+                    "自己使用艾玛的可能性技能时，选择收牌角色后弹出确认（默认开启）",
+                    "自己使用艾瑪的可能性技能時，選擇收牌角色後彈出確認（預設開啟）",
+                    "Confirm before releasing Emma's skill after choosing the recipient (on by default)"));
                 _config.SaveIfDirty();
                 ReloadConfiguration();
             } catch (Exception ex) {
@@ -45,7 +50,8 @@ namespace EmmaCardSelect {
         private void ReloadConfiguration() => _service?.Configure(
             _config?.GetBool(AnnounceKey, false) ?? false,
             _config?.GetBool(AnnounceCandidatesKey, false) ?? false,
-            _config?.GetBool(MarkRemoteCandidatesKey, false) ?? false);
+            _config?.GetBool(MarkRemoteCandidatesKey, false) ?? false,
+            _config?.GetBool(ConfirmSkillKey, true) ?? true);
 
         public override void OnConfigChanged() => ReloadConfiguration();
 
