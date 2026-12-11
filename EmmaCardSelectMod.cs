@@ -14,7 +14,7 @@ namespace EmmaCardSelect {
         private ModConfig? _config;
 
         public override string Name => "EmmaCardSelect";
-        public override string Version => "1.2.0";
+        public override string Version => "1.3.0";
         public override string Author => "Glyceryl6";
         public override string Description =>
             "显示樱羽艾玛的选牌对象和候选牌，支持自己/队友候选牌标记、发牌提示与候选牌快捷短语。";
