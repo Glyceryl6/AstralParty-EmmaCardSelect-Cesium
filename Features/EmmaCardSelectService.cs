@@ -113,12 +113,12 @@ namespace EmmaCardSelect.Features {
             catch (Exception ex) { SdkLog.Warn(Tag, "SDK 事件维护启动失败：" + ex.Message); }
         }
 
-        internal void Configure(bool announcePrepareGift, bool announceCandidates, bool markRemoteCandidates, bool confirmSkill, bool skillDiagnostics) {
+        internal void Configure(bool announcePrepareGift, bool announceCandidates, bool markRemoteCandidates, bool confirmSkill, bool skillDiagnostics, bool retargetTest) {
             _announcePrepareGift = announcePrepareGift;
             _announceCandidates = announceCandidates;
             _markRemoteCandidates = markRemoteCandidates;
             _skillConfirmation.Configure(confirmSkill, skillDiagnostics);
-            _skillDiagnostics.Configure(skillDiagnostics);
+            _skillDiagnostics.Configure(skillDiagnostics, retargetTest);
             if (!markRemoteCandidates) _view.SetMarkMode(false);
         }
 
@@ -177,7 +177,7 @@ namespace EmmaCardSelect.Features {
                 }
                 DateTime now = DateTime.UtcNow;
                 _skillDiagnostics.Tick(game, now);
-                _skillConfirmation.Tick(game, room, _skillDiagnostics);
+                _skillConfirmation.Tick(game, room);
                 if (now >= _nextHookCheck) {
                     _nextHookCheck = now.AddMilliseconds(250);
                     EnsureObservers(game);
@@ -433,6 +433,8 @@ namespace EmmaCardSelect.Features {
                             }
                             break;
                         }
+                        if (game.account?.IsSelf(item.PlayerId) == true)
+                            _skillDiagnostics.NoteResult(item.PlayerId, item.CardId);
                         if (IsRemoteEmma(game, item.PlayerId)) {
                             if (item.PlayerId == _actor) CloseRemote("选牌完成");
                             HandleGiftResult(game, item);

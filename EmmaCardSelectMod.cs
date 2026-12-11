@@ -12,6 +12,7 @@ namespace EmmaCardSelect {
         private const string MarkRemoteCandidatesKey = "chat.mark_remote_candidates";
         private const string ConfirmSkillKey = "skill.confirm_before_release";
         private const string SkillDiagnosticsKey = "debug.skill_rpc_diagnostics";
+        private const string RetargetTestKey = "debug.skill_retarget_test";
         private EmmaCardSelectService? _service;
         private ModConfig? _config;
 
@@ -42,9 +43,13 @@ namespace EmmaCardSelect {
                     "自己使用艾瑪的可能性技能時，選擇收牌角色後彈出確認（預設開啟）",
                     "Confirm before releasing Emma's skill after choosing the recipient (on by default)"));
                 _config.SetDefault(SkillDiagnosticsKey, false, ConfigDoc.Of(
-                    "测试：点击艾玛技能后显示测试入口，记录技能和选牌请求及错误码；无目标测试仅限单人/机器人房间，需再次确认（默认关闭）",
-                    "測試：點擊艾瑪技能後顯示測試入口，記錄技能和選牌請求及錯誤碼；無目標測試僅限單人/機器人房間，需再次確認（預設關閉）",
-                    "Test: show a test menu when using Emma, log responses; targetless test requires explicit confirmation and a solo/bot room (off by default)"));
+                    "测试：记录艾玛技能、选牌请求和实际错误码（默认关闭）",
+                    "測試：記錄艾瑪技能、選牌請求和實際錯誤碼（預設關閉）",
+                    "Test: log Emma's skill and card selection requests and response errors (off by default)"));
+                _config.SetDefault(RetargetTestKey, false, ConfigDoc.Of(
+                    "测试：本人艾玛先指定机器人，选牌时可确认尝试改给另一名机器人。仅限无其他真人或观战者的非匹配测试房间（至少两名存活机器人），需同时开启技能诊断（默认关闭）",
+                    "測試：本人艾瑪先指定機器人，選牌時可確認嘗試改給另一名機器人。僅限無其他真人或觀戰者的非配對測試房間（至少兩名存活機器人），需同時開啟技能診斷（預設關閉）",
+                    "Test: try changing an initial bot recipient to another living bot at card selection, only in a non-match solo/bot room with at least two living bots and diagnostics enabled (off by default)"));
                 _config.SaveIfDirty();
                 ReloadConfiguration();
             } catch (Exception ex) {
@@ -57,7 +62,8 @@ namespace EmmaCardSelect {
             _config?.GetBool(AnnounceCandidatesKey, false) ?? false,
             _config?.GetBool(MarkRemoteCandidatesKey, false) ?? false,
             _config?.GetBool(ConfirmSkillKey, true) ?? true,
-            _config?.GetBool(SkillDiagnosticsKey, false) ?? false);
+            _config?.GetBool(SkillDiagnosticsKey, false) ?? false,
+            _config?.GetBool(RetargetTestKey, false) ?? false);
 
         public override void OnConfigChanged() => ReloadConfiguration();
 
