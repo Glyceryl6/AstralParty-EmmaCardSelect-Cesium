@@ -5,7 +5,6 @@ using CesiumLoader.SDK.Gameplay;
 using CesiumLoader.SDK.Logging;
 using Core.Net;
 using Core.Scene;
-using Cysharp.Threading.Tasks;
 using GameLogic;
 using party.protocol;
 using UI;
@@ -44,9 +43,6 @@ namespace EmmaCardSelect.Features {
         private bool _announcePrepareGift;
         private bool _announceCandidates;
         private bool _markRemoteCandidates;
-        private bool _predictConflictLogged;
-        private bool _resultConflictLogged;
-        private bool _startConflictLogged;
         private bool _firstBatch;
         private bool _firstRaw;
         private DateTime _nextHookCheck;
@@ -63,14 +59,11 @@ namespace EmmaCardSelect.Features {
         private bool _readyWaitLogged;
 
         private PredictActionS2CRPC? _predictRpc;
-        private PredictActionS2CRPC.OnPredictActionS2CServerDelegate? _predictOriginal;
-        private PredictActionS2CRPC.OnPredictActionS2CServerDelegate? _predictWrapper;
         private SelectCardS2CRPC? _resultRpc;
-        private SelectCardS2CRPC.OnSelectCardS2CServerDelegate? _resultOriginal;
-        private SelectCardS2CRPC.OnSelectCardS2CServerDelegate? _resultWrapper;
         private ActionStartNotifyS2CRPC? _startRpc;
-        private ActionStartNotifyS2CRPC.OnActionStartNotifyS2CServerDelegate? _startOriginal;
-        private ActionStartNotifyS2CRPC.OnActionStartNotifyS2CServerDelegate? _startWrapper;
+        private readonly RpcObserverGuard _predictObserver = new RpcObserverGuard();
+        private readonly RpcObserverGuard _resultObserver = new RpcObserverGuard();
+        private readonly RpcObserverGuard _startObserver = new RpcObserverGuard();
 
         private enum Kind { Batch, Raw, Skill, Result, Start }
 
@@ -126,15 +119,16 @@ namespace EmmaCardSelect.Features {
         }
 
         internal void Reset() {
-            ClearCandidateMarkOverlays();
             lock (_gate) {
                 _generation++;
                 _queue.Clear();
                 _dropped = 0;
             }
-            CloseRemote("场景或房间切换");
+            // 先停止观察，再清理界面；即使其他 Mod 仍持有旧包装，也不会向新对局写入记录。
             Unhook();
             SetRawFallback(false);
+            ClearCandidateMarkOverlays();
+            CloseRemote("场景或房间切换");
             _room = null;
             _roomStart = 0;
             _seenSelections.Clear();
@@ -144,7 +138,6 @@ namespace EmmaCardSelect.Features {
             _recentSelection.Clear();
             _pendingSelections.Clear();
             _giftNotices.Clear();
-            _predictConflictLogged = _resultConflictLogged = _startConflictLogged = false;
             _firstBatch = _firstRaw = false;
             _nextHookCheck = _nextSdkCheck = DateTime.MinValue;
         }
@@ -153,6 +146,10 @@ namespace EmmaCardSelect.Features {
             _disposed = true;
             GameEvents.SkillUsed -= OnSkillUsed;
             Reset();
+            _predictObserver.Forget();
+            _resultObserver.Forget();
+            _startObserver.Forget();
+            _predictRpc = null; _resultRpc = null; _startRpc = null;
             _view.Dispose();
             SdkLog.Info(Tag, "已卸载。" );
         }
@@ -275,100 +272,102 @@ namespace EmmaCardSelect.Features {
         }
 
         private void EnsureObservers(GameLogicManager game) {
-            if (!NetManager.hasInstance) return;
+            // RawAction 独立于直接观察入口；即使 1002 被其他 Mod 接管，也保留 SDK 补充观察。
+            SetRawFallback(true);
+            if (!NetManager.hasInstance) { Unhook(); return; }
             var rpc = NetManager.inst.RPC;
-            if (rpc == null) return;
+            if (rpc == null) { Unhook(); return; }
             EnsurePredict(rpc.PredictActionS2C, game.battle);
             EnsureResult(rpc.SelectCardS2C, game.card);
             EnsureStart(rpc.ActionStartNotifyS2C, game.battle);
         }
 
-        private void EnsurePredict(PredictActionS2CRPC rpc, BattleLogic owner) {
-            if (rpc == null) return;
-            if (!ReferenceEquals(_predictRpc, rpc)) DetachPredict();
-            var current = rpc.OnPredictActionS2CServerCallBackAsync;
-            if (current == null) return;
-            if (current == _predictWrapper) { SetRawFallback(true); return; }
-
-            // 在当前回调链外层追加观察，始终调用原委托，不覆盖 SDK 或其他 Mod 的原处理。
-            // 回放通过 RPCMsgManager 重放 1002 时可在这里取得完整的 Action.NotBro。
-            int generation = Generation();
-            var original = current;
+        private void EnsurePredict(PredictActionS2CRPC? rpc, BattleLogic owner) {
+            if (rpc == null) { DetachPredict(); return; }
+            if (!ReferenceEquals(_predictRpc, rpc)) {
+                DetachPredict();
+                _predictObserver.Forget();
+                _predictRpc = rpc;
+            }
+            var original = rpc.OnPredictActionS2CServerCallBackAsync;
+            var lease = _predictObserver.TryPrepare(original, owner, "OnPredictActionS2CServerCallBack", Generation(), "1002");
+            if (lease == null || original == null) return;
             PredictActionS2CRPC.OnPredictActionS2CServerDelegate wrapper = (model, err, dispatch) => {
-                if (!_disposed && err == 0) {
+                int generation = lease.Generation;
+                if (!_disposed && generation >= 0 && err == 0) {
                     try { ObservePredict(model, generation); } catch (Exception) { }
                 }
                 return original(model, err, dispatch);
             };
-            _predictRpc = rpc;
-            _predictOriginal = original;
-            _predictWrapper = wrapper;
+            if (!RpcObserverGuard.Same(rpc.OnPredictActionS2CServerCallBackAsync, original)) return;
+            _predictObserver.RecordInstall(original, wrapper, lease);
             rpc.OnPredictActionS2CServerCallBackAsync = wrapper;
-            // 实时私有动作仍由 RawAction 补充；主线程会依据 NotBro 决定是否显示。
-            SetRawFallback(true);
-            SdkLog.Info(Tag, "1002 动作观察已追加到现有回调链；保留原版处理并启用 RawAction 补充观察。" );
+            SdkLog.Info(Tag, "1002 动作观察已安装；保留原有处理并启用 RawAction 补充观察。");
         }
 
-        private void EnsureResult(SelectCardS2CRPC rpc, CardLogic owner) {
-            if (rpc == null) return;
-            if (!ReferenceEquals(_resultRpc, rpc)) DetachResult();
-            var current = rpc.OnSelectCardS2CServerCallBackAsync;
-            if (current == null || current == _resultWrapper) return;
-            int generation = Generation();
-            var original = current;
+        private void EnsureResult(SelectCardS2CRPC? rpc, CardLogic owner) {
+            if (rpc == null) { DetachResult(); return; }
+            if (!ReferenceEquals(_resultRpc, rpc)) {
+                DetachResult();
+                _resultObserver.Forget();
+                _resultRpc = rpc;
+            }
+            var original = rpc.OnSelectCardS2CServerCallBackAsync;
+            var lease = _resultObserver.TryPrepare(original, owner, "OnSelectCardS2CServerCallBack", Generation(), "5404");
+            if (lease == null || original == null) return;
             SelectCardS2CRPC.OnSelectCardS2CServerDelegate wrapper = (model, err, dispatch) => {
-                if (!_disposed && err == 0 && model != null) {
+                int generation = lease.Generation;
+                if (!_disposed && generation >= 0 && err == 0 && model != null) {
                     try { Enqueue(new Observation { Type = Kind.Result, Generation = generation, PlayerId = model.PlayerId, CardId = model.CardId }); }
                     catch (Exception) { }
                 }
                 return original(model, err, dispatch);
             };
-            _resultRpc = rpc;
-            _resultOriginal = original;
-            _resultWrapper = wrapper;
+            if (!RpcObserverGuard.Same(rpc.OnSelectCardS2CServerCallBackAsync, original)) return;
+            _resultObserver.RecordInstall(original, wrapper, lease);
             rpc.OnSelectCardS2CServerCallBackAsync = wrapper;
-            SdkLog.Info(Tag, "5404 选牌完成观察已追加到现有回调链。" );
+            SdkLog.Info(Tag, "5404 选牌完成观察已安装。");
         }
 
-        private void EnsureStart(ActionStartNotifyS2CRPC rpc, BattleLogic owner) {
-            if (rpc == null) return;
-            if (!ReferenceEquals(_startRpc, rpc)) DetachStart();
-            var current = rpc.OnActionStartNotifyS2CServerCallBackAsync;
-            if (current == null || current == _startWrapper) return;
-            int generation = Generation();
-            var original = current;
+        private void EnsureStart(ActionStartNotifyS2CRPC? rpc, BattleLogic owner) {
+            if (rpc == null) { DetachStart(); return; }
+            if (!ReferenceEquals(_startRpc, rpc)) {
+                DetachStart();
+                _startObserver.Forget();
+                _startRpc = rpc;
+            }
+            var original = rpc.OnActionStartNotifyS2CServerCallBackAsync;
+            var lease = _startObserver.TryPrepare(original, owner, "OnActionStartNotifyS2CServerCallBack", Generation(), "1026");
+            if (lease == null || original == null) return;
             ActionStartNotifyS2CRPC.OnActionStartNotifyS2CServerDelegate wrapper = (model, err, dispatch) => {
-                if (!_disposed && err == 0 && model != null) {
+                int generation = lease.Generation;
+                if (!_disposed && generation >= 0 && err == 0 && model != null) {
                     try { Enqueue(new Observation { Type = Kind.Start, Generation = generation, PlayerId = model.PlayerId }); }
                     catch (Exception) { }
                 }
                 return original(model, err, dispatch);
             };
-            _startRpc = rpc;
-            _startOriginal = original;
-            _startWrapper = wrapper;
+            if (!RpcObserverGuard.Same(rpc.OnActionStartNotifyS2CServerCallBackAsync, original)) return;
+            _startObserver.RecordInstall(original, wrapper, lease);
             rpc.OnActionStartNotifyS2CServerCallBackAsync = wrapper;
-            SdkLog.Info(Tag, "1026 玩家行动开始观察已追加到现有回调链。" );
+            SdkLog.Info(Tag, "1026 玩家行动开始观察已安装。");
         }
 
         private void Unhook() { DetachPredict(); DetachResult(); DetachStart(); }
         private void DetachPredict() {
-            if (_predictRpc != null && _predictWrapper != null &&
-                _predictRpc.OnPredictActionS2CServerCallBackAsync == _predictWrapper)
-                _predictRpc.OnPredictActionS2CServerCallBackAsync = _predictOriginal;
-            _predictRpc = null; _predictWrapper = null; _predictOriginal = null;
+            var rpc = _predictRpc;
+            if (_predictObserver.TryDetach(rpc?.OnPredictActionS2CServerCallBackAsync, out var original) && rpc != null)
+                rpc.OnPredictActionS2CServerCallBackAsync = (PredictActionS2CRPC.OnPredictActionS2CServerDelegate)original!;
         }
         private void DetachResult() {
-            if (_resultRpc != null && _resultWrapper != null &&
-                _resultRpc.OnSelectCardS2CServerCallBackAsync == _resultWrapper)
-                _resultRpc.OnSelectCardS2CServerCallBackAsync = _resultOriginal;
-            _resultRpc = null; _resultWrapper = null; _resultOriginal = null;
+            var rpc = _resultRpc;
+            if (_resultObserver.TryDetach(rpc?.OnSelectCardS2CServerCallBackAsync, out var original) && rpc != null)
+                rpc.OnSelectCardS2CServerCallBackAsync = (SelectCardS2CRPC.OnSelectCardS2CServerDelegate)original!;
         }
         private void DetachStart() {
-            if (_startRpc != null && _startWrapper != null &&
-                _startRpc.OnActionStartNotifyS2CServerCallBackAsync == _startWrapper)
-                _startRpc.OnActionStartNotifyS2CServerCallBackAsync = _startOriginal;
-            _startRpc = null; _startWrapper = null; _startOriginal = null;
+            var rpc = _startRpc;
+            if (_startObserver.TryDetach(rpc?.OnActionStartNotifyS2CServerCallBackAsync, out var original) && rpc != null)
+                rpc.OnActionStartNotifyS2CServerCallBackAsync = (ActionStartNotifyS2CRPC.OnActionStartNotifyS2CServerDelegate)original!;
         }
 
         private void Drain(GameLogicManager game, RoomInfo room) {
