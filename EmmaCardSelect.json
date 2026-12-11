@@ -1,9 +1,9 @@
 {
   "id": "EmmaCardSelect",
   "name": "樱羽艾玛选牌显示",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "author": "Glyceryl6",
-  "description": "显示樱羽艾玛的选牌对象和候选牌，支持回放、自己/队友候选牌标记、发牌提示与候选牌快捷短语。",
+  "description": "显示樱羽艾玛的选牌对象和候选牌，支持回放、自己/队友候选牌标记、发牌提示与候选牌快捷短语，支持技能发动确认。",
   "permissions": 11,
   "sdkVersion": "4.2.2",
   "dependencies": []
